@@ -1,7 +1,12 @@
 
 import streamlit as st
+import requests
+import re
+import time
+from bs4 import BeautifulSoup
+from urllib.parse import urlparse, urljoin
+from urllib.robotparser import RobotFileParser
 from supabase import create_client
-from urllib.parse import urlparse
 
 st.set_page_config(
     page_title="Readers Society Outreach",
@@ -11,6 +16,15 @@ st.set_page_config(
 
 st.title("📚 Readers Society")
 st.caption("Author Outreach Management Dashboard")
+
+USER_AGENT = "ReadersSocietyResearchBot/1.0"
+REQUEST_TIMEOUT = 20
+MAX_PAGES_PER_RUN = 3
+
+BOOKLIFE_START = (
+    "https://booklife.com/project-browse/"
+    "adult/fiction-mystery-thriller/104"
+)
 
 # DATABASE CONNECTION
 try:
@@ -138,6 +152,13 @@ except Exception as e:
     campaigns = []
 
 
+campaign_options = {
+    c.get("platform_name") or c["platform_url"]: c["id"]
+    for c in campaigns
+}
+
+
+# CAMPAIGNS
 st.divider()
 st.header("Campaigns")
 
@@ -187,15 +208,325 @@ for campaign in campaigns:
         st.write("Status:", campaign["status"])
 
 
+# DISCOVERY ENGINE
+def fetch_page(url):
+    response = requests.get(
+        url,
+        headers={"User-Agent": USER_AGENT},
+        timeout=REQUEST_TIMEOUT
+    )
+
+    response.raise_for_status()
+    return response.text
+
+
+def check_robots(url):
+    parsed = urlparse(url)
+    robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
+
+    response = requests.get(
+        robots_url,
+        headers={"User-Agent": USER_AGENT},
+        timeout=REQUEST_TIMEOUT
+    )
+
+    if response.status_code == 404:
+        return True
+
+    response.raise_for_status()
+
+    parser = RobotFileParser()
+    parser.set_url(robots_url)
+    parser.parse(response.text.splitlines())
+
+    return parser.can_fetch(USER_AGENT, url)
+
+
+def extract_booklife_entries(html, page_url):
+    soup = BeautifulSoup(html, "html.parser")
+    entries = []
+
+    headings = soup.find_all(["h2", "h3", "h4"])
+
+    for heading in headings:
+
+        title = heading.get_text(" ", strip=True)
+
+        if not title or len(title) < 2:
+            continue
+
+        container = heading
+
+        for _ in range(4):
+            if container.parent:
+                container = container.parent
+
+            text = container.get_text(" ", strip=True)
+
+            if re.search(r"\bby\s+", text, re.I):
+                break
+
+        text = container.get_text(" ", strip=True)
+
+        author_match = re.search(
+            r"\bby\s+(.+?)(?=\s{2,}|$)",
+            text,
+            re.I
+        )
+
+        if not author_match:
+            continue
+
+        author_name = author_match.group(1).strip()
+
+        author_name = re.split(
+            r"\b(?:more|read more)\b",
+            author_name,
+            flags=re.I
+        )[0].strip()
+
+        if not author_name or len(author_name) > 100:
+            continue
+
+        heading_link = heading.find("a", href=True)
+
+        book_url = None
+
+        if heading_link:
+            book_url = urljoin(
+                page_url,
+                heading_link["href"]
+            )
+
+        description = text
+
+        if title in description:
+            description = description.split(title, 1)[-1]
+
+        description = re.sub(
+            r"^\s*by\s+" + re.escape(author_name),
+            "",
+            description,
+            flags=re.I
+        ).strip()
+
+        entries.append({
+            "name": author_name,
+            "title": title,
+            "description": description[:3000],
+            "source_url": page_url,
+            "book_url": book_url
+        })
+
+    # Remove repeated entries from the same page
+    unique = {}
+
+    for entry in entries:
+        key = (
+            entry["name"].lower(),
+            entry["title"].lower()
+        )
+        unique[key] = entry
+
+    return list(unique.values())
+
+
+def discover_booklife():
+    pages_to_visit = [BOOKLIFE_START]
+    visited = set()
+    discoveries = []
+    errors = []
+
+    while pages_to_visit and len(visited) < MAX_PAGES_PER_RUN:
+
+        page_url = pages_to_visit.pop(0)
+
+        if page_url in visited:
+            continue
+
+        visited.add(page_url)
+
+        try:
+            if not check_robots(page_url):
+                errors.append(
+                    f"Robots policy disallows access to {page_url}"
+                )
+                continue
+
+            html = fetch_page(page_url)
+
+            entries = extract_booklife_entries(
+                html,
+                page_url
+            )
+
+            discoveries.extend(entries)
+
+            soup = BeautifulSoup(html, "html.parser")
+
+            for link in soup.find_all("a", href=True):
+
+                next_url = urljoin(
+                    page_url,
+                    link["href"]
+                )
+
+                parsed = urlparse(next_url)
+
+                if (
+                    parsed.netloc == "booklife.com"
+                    and "/project-browse/" in parsed.path
+                    and next_url not in visited
+                    and next_url not in pages_to_visit
+                ):
+                    pages_to_visit.append(next_url)
+
+            time.sleep(1.5)
+
+        except Exception as e:
+            errors.append(f"{page_url}: {str(e)}")
+
+    return discoveries, errors, len(visited)
+
+
+# PLATFORM DISCOVERY INTERFACE
+st.divider()
+st.header("Automatic Platform Discovery")
+
+st.write(
+    "Enter a platform name or domain. "
+    "The system selects the available platform connector."
+)
+
+with st.form("discovery_form"):
+
+    platform_input = st.text_input(
+        "Platform",
+        placeholder="booklife.com"
+    )
+
+    discovery_campaign = st.selectbox(
+        "Save discoveries under campaign",
+        ["None"] + list(campaign_options.keys())
+    )
+
+    start_discovery = st.form_submit_button(
+        "Start discovery"
+    )
+
+
+if start_discovery:
+
+    platform = platform_input.strip().lower()
+
+    platform = platform.replace("https://", "")
+    platform = platform.replace("http://", "")
+    platform = platform.split("/")[0].strip()
+
+    if not platform:
+        st.error("Enter a platform name or domain.")
+
+    elif platform not in ("booklife.com", "www.booklife.com"):
+        st.warning(
+            "This platform does not have a connected discovery "
+            "connector yet. BookLife is the first supported source."
+        )
+
+    else:
+        st.info("Connecting to BookLife...")
+
+        with st.spinner("Discovering author and book listings..."):
+
+            discoveries, errors, pages_checked = discover_booklife()
+
+        saved_count = 0
+        duplicate_count = 0
+        skipped_count = 0
+
+        selected_campaign_id = campaign_options.get(
+            discovery_campaign
+        )
+
+        for item in discoveries:
+
+            try:
+                existing = (
+                    supabase.table("authors")
+                    .select("id")
+                    .eq("owner_id", user_id)
+                    .eq("name", item["name"])
+                    .limit(1)
+                    .execute()
+                ).data or []
+
+                if existing:
+                    duplicate_count += 1
+                    continue
+
+                author_data = {
+                    "owner_id": user_id,
+                    "name": item["name"],
+                    "profile_url": None,
+                    "source_url": item["source_url"],
+                    "book_titles": [item["title"]],
+                    "book_descriptions": [
+                        item["description"]
+                    ],
+                    "genres": ["Mystery/Thriller"],
+                    "email": None,
+                    "public_email": None,
+                    "email_status": "unknown",
+                    "qualification_status": "pending",
+                    "qualification_reason": (
+                        "Discovered from BookLife. "
+                        "Requires further research."
+                    ),
+                    "contact_status": "discovered",
+                    "campaign_id": selected_campaign_id,
+                    "research_data": {
+                        "book_page_url": item["book_url"],
+                        "discovery_platform": "BookLife"
+                    }
+                }
+
+                supabase.table("authors").insert(
+                    author_data
+                ).execute()
+
+                saved_count += 1
+
+            except Exception:
+                skipped_count += 1
+
+        st.success("Discovery run completed.")
+
+        col1, col2, col3 = st.columns(3)
+
+        col1.metric("Pages checked", pages_checked)
+        col2.metric("Authors saved", saved_count)
+        col3.metric("Duplicates", duplicate_count)
+
+        if skipped_count:
+            st.warning(
+                f"{skipped_count} records could not be saved."
+            )
+
+        if errors:
+            with st.expander("Discovery errors"):
+                for error in errors:
+                    st.write(error)
+
+        if not discoveries:
+            st.warning(
+                "No author records were extracted. "
+                "The page structure may need connector adjustments."
+            )
+
+
 # AUTHOR MANAGEMENT
 st.divider()
 st.header("Author Management")
 st.subheader("Add an author manually")
-
-campaign_options = {
-    c.get("platform_name") or c["platform_url"]: c["id"]
-    for c in campaigns
-}
 
 with st.form("author_form"):
 
@@ -399,6 +730,7 @@ except Exception as e:
 
 st.divider()
 st.caption(
-    "Automated author discovery, research and email sending "
-    "are not connected yet."
+    "BookLife discovery connector: initial version. "
+    "Other platform connectors and automated research/email "
+    "workflows are not connected yet."
 )
