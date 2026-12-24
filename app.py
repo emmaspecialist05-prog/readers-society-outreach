@@ -11,7 +11,7 @@ st.set_page_config(
 st.title("📚 Readers Society")
 st.caption("Author Outreach Management Dashboard")
 
-# Connect to Supabase
+# DATABASE CONNECTION
 try:
     supabase = create_client(
         st.secrets["SUPABASE_URL"],
@@ -21,74 +21,135 @@ except Exception as e:
     st.error(f"Database connection failed: {e}")
     st.stop()
 
-# Session state
-if "user" not in st.session_state:
-    st.session_state.user = None
 
-# Authentication
-if st.session_state.user is None:
+# SESSION MANAGEMENT
+def save_session(session):
+    st.session_state.access_token = session.access_token
+    st.session_state.refresh_token = session.refresh_token
+
+
+def clear_session():
+    for key in ["access_token", "refresh_token"]:
+        if key in st.session_state:
+            del st.session_state[key]
+
+
+current_user = None
+
+if (
+    st.session_state.get("access_token")
+    and st.session_state.get("refresh_token")
+):
+    try:
+        supabase.auth.set_session(
+            st.session_state.access_token,
+            st.session_state.refresh_token
+        )
+
+        current_user = supabase.auth.get_user().user
+
+        updated_session = supabase.auth.get_session()
+
+        if updated_session:
+            save_session(updated_session)
+
+    except Exception:
+        clear_session()
+        current_user = None
+
+
+# AUTHENTICATION
+if current_user is None:
+
     st.subheader("Account")
 
     tab1, tab2 = st.tabs(["Sign in", "Create account"])
 
     with tab1:
-        email = st.text_input("Email", key="login_email")
-        password = st.text_input(
-            "Password", type="password", key="login_password"
-        )
+        with st.form("login_form"):
+            email = st.text_input("Email")
+            password = st.text_input(
+                "Password",
+                type="password"
+            )
 
-        if st.button("Sign in"):
+            login = st.form_submit_button("Sign in")
+
+        if login:
             try:
                 result = supabase.auth.sign_in_with_password({
                     "email": email,
                     "password": password
                 })
-                st.session_state.user = result.user
-                st.rerun()
-            except Exception:
-                st.error("Sign-in failed. Check your details.")
 
-    with tab2:
-        new_email = st.text_input("Email", key="signup_email")
-        new_password = st.text_input(
-            "Password", type="password", key="signup_password"
-        )
-
-        if st.button("Create account"):
-            try:
-                result = supabase.auth.sign_up({
-                    "email": new_email,
-                    "password": new_password
-                })
-
-                if result.user and result.session:
-                    st.session_state.user = result.user
+                if result.session:
+                    save_session(result.session)
                     st.rerun()
                 else:
-                    st.success(
-                        "Account created. Check your email to verify it, "
-                        "then sign in."
-                    )
-            except Exception as e:
-                st.error(f"Account creation failed: {e}")
+                    st.error("Sign-in failed. Please try again.")
+
+            except Exception:
+                st.error("Sign-in failed. Check your email and password.")
+
+    with tab2:
+        with st.form("signup_form"):
+            new_email = st.text_input("Email")
+            new_password = st.text_input(
+                "Password",
+                type="password"
+            )
+
+            signup = st.form_submit_button("Create account")
+
+        if signup:
+            if len(new_password) < 6:
+                st.error("Password must contain at least 6 characters.")
+            else:
+                try:
+                    result = supabase.auth.sign_up({
+                        "email": new_email,
+                        "password": new_password
+                    })
+
+                    if result.session:
+                        save_session(result.session)
+                        st.success("Account created successfully!")
+                        st.rerun()
+                    else:
+                        st.success(
+                            "Account created. Verify your email, "
+                            "then sign in."
+                        )
+
+                except Exception as e:
+                    st.error(f"Account creation failed: {e}")
 
     st.stop()
 
-user_id = st.session_state.user.id
 
-# Dashboard
+# LOGGED-IN DASHBOARD
+user_id = current_user.id
+
 st.success("Database connected. You are signed in.")
 
 if st.button("Sign out"):
-    supabase.auth.sign_out()
-    st.session_state.user = None
+    try:
+        supabase.auth.sign_out()
+    except Exception:
+        pass
+
+    clear_session()
     st.rerun()
+
 
 st.divider()
 
+
+# CREATE CAMPAIGN
 st.subheader("Create campaign")
 
 with st.form("campaign_form"):
+
     platform_url = st.text_input(
         "Platform or website URL",
         placeholder="https://example.com"
@@ -106,8 +167,10 @@ with st.form("campaign_form"):
     submitted = st.form_submit_button("Save campaign")
 
     if submitted:
+
         if not platform_url.startswith(("https://", "http://")):
             st.error("Enter a valid website URL.")
+
         else:
             try:
                 supabase.table("campaigns").insert({
@@ -119,11 +182,15 @@ with st.form("campaign_form"):
                 }).execute()
 
                 st.success("Campaign saved successfully!")
+
             except Exception as e:
                 st.error(f"Could not save campaign: {e}")
 
+
 st.divider()
 
+
+# DISPLAY CAMPAIGNS
 st.subheader("Your campaigns")
 
 try:
@@ -136,21 +203,29 @@ try:
     )
 
     if campaigns.data:
+
         for campaign in campaigns.data:
+
             with st.expander(
-                campaign.get("platform_name") or campaign["platform_url"]
+                campaign.get("platform_name")
+                or campaign["platform_url"]
             ):
+
                 st.write("Website:", campaign["platform_url"])
                 st.write("Daily target:", campaign["daily_target"])
                 st.write("Status:", campaign["status"])
+
     else:
         st.info("No campaigns saved yet.")
 
 except Exception as e:
     st.error(f"Could not load campaigns: {e}")
 
+
 st.divider()
 
+
+# AUTHOR STATISTICS
 st.subheader("Author statistics")
 
 try:
@@ -163,18 +238,33 @@ try:
 
     records = authors.data or []
 
-    a, b, c = st.columns(3)
-    a.metric("Authors discovered", len(records))
-    b.metric(
+    col1, col2, col3 = st.columns(3)
+
+    col1.metric("Authors discovered", len(records))
+
+    col2.metric(
         "Qualified",
-        sum(1 for x in records if x["qualification_status"] == "qualified")
+        sum(
+            1 for author in records
+            if author["qualification_status"] == "qualified"
+        )
     )
-    c.metric(
+
+    col3.metric(
         "Emails sent",
-        sum(1 for x in records if x["contact_status"] == "sent")
+        sum(
+            1 for author in records
+            if author["contact_status"] == "sent"
+        )
     )
 
 except Exception as e:
     st.error(f"Could not load statistics: {e}")
 
-st.caption("Author discovery and email sending are not connected yet.")
+
+st.divider()
+
+st.caption(
+    "Author discovery, research and email sending "
+    "will be connected in the next development stages."
+)
