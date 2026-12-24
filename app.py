@@ -1,6 +1,7 @@
 
 import streamlit as st
 from supabase import create_client
+from urllib.parse import urlparse
 
 st.set_page_config(
     page_title="Readers Society Outreach",
@@ -29,8 +30,8 @@ def save_session(session):
 
 
 def clear_session():
-    for key in ["access_token", "refresh_token"]:
-        st.session_state.pop(key, None)
+    st.session_state.pop("access_token", None)
+    st.session_state.pop("refresh_token", None)
 
 
 current_user = None
@@ -56,6 +57,7 @@ if (
 
 # AUTHENTICATION
 if current_user is None:
+
     st.subheader("Account")
 
     tab1, tab2 = st.tabs(["Sign in", "Create account"])
@@ -69,7 +71,7 @@ if current_user is None:
         if login:
             try:
                 result = supabase.auth.sign_in_with_password({
-                    "email": email,
+                    "email": email.strip(),
                     "password": password
                 })
 
@@ -85,15 +87,13 @@ if current_user is None:
     with tab2:
         with st.form("signup_form"):
             new_email = st.text_input("Email")
-            new_password = st.text_input(
-                "Password", type="password"
-            )
+            new_password = st.text_input("Password", type="password")
             signup = st.form_submit_button("Create account")
 
         if signup:
             try:
                 result = supabase.auth.sign_up({
-                    "email": new_email,
+                    "email": new_email.strip(),
                     "password": new_password
                 })
 
@@ -101,9 +101,7 @@ if current_user is None:
                     save_session(result.session)
                     st.rerun()
                 else:
-                    st.success(
-                        "Account created. Verify your email, then sign in."
-                    )
+                    st.success("Verify your email, then sign in.")
 
             except Exception as e:
                 st.error(f"Registration failed: {e}")
@@ -111,7 +109,6 @@ if current_user is None:
     st.stop()
 
 
-# LOGGED-IN USER
 user_id = current_user.id
 
 st.success("Database connected. You are signed in.")
@@ -128,14 +125,13 @@ if st.button("Sign out"):
 
 # LOAD CAMPAIGNS
 try:
-    campaign_result = (
+    campaigns = (
         supabase.table("campaigns")
         .select("*")
         .eq("owner_id", user_id)
         .order("created_at", desc=True)
         .execute()
-    )
-    campaigns = campaign_result.data or []
+    ).data or []
 
 except Exception as e:
     st.error(f"Campaign loading failed: {e}")
@@ -143,17 +139,11 @@ except Exception as e:
 
 
 st.divider()
-
-# CAMPAIGN MANAGEMENT
 st.header("Campaigns")
 
 with st.expander("Create a new campaign"):
     with st.form("campaign_form"):
-        platform_url = st.text_input(
-            "Platform or website URL",
-            placeholder="https://example.com"
-        )
-
+        platform_url = st.text_input("Platform or website URL")
         platform_name = st.text_input("Platform name")
 
         daily_target = st.number_input(
@@ -166,13 +156,16 @@ with st.expander("Create a new campaign"):
         submitted = st.form_submit_button("Save campaign")
 
         if submitted:
-            if not platform_url.startswith(("https://", "http://")):
+            clean_url = platform_url.strip()
+            parsed = urlparse(clean_url)
+
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
                 st.error("Enter a valid website URL.")
             else:
                 try:
                     supabase.table("campaigns").insert({
-                        "platform_url": platform_url,
-                        "platform_name": platform_name,
+                        "platform_url": clean_url,
+                        "platform_name": platform_name.strip(),
                         "daily_target": daily_target,
                         "owner_id": user_id,
                         "status": "paused"
@@ -185,24 +178,18 @@ with st.expander("Create a new campaign"):
                     st.error(f"Could not save campaign: {e}")
 
 
-if campaigns:
-    for campaign in campaigns:
-        with st.expander(
-            campaign.get("platform_name")
-            or campaign["platform_url"]
-        ):
-            st.write("Website:", campaign["platform_url"])
-            st.write("Daily target:", campaign["daily_target"])
-            st.write("Status:", campaign["status"])
-else:
-    st.info("No campaigns saved yet.")
+for campaign in campaigns:
+    with st.expander(
+        campaign.get("platform_name") or campaign["platform_url"]
+    ):
+        st.write("Website:", campaign["platform_url"])
+        st.write("Daily target:", campaign["daily_target"])
+        st.write("Status:", campaign["status"])
 
-
-st.divider()
 
 # AUTHOR MANAGEMENT
+st.divider()
 st.header("Author Management")
-
 st.subheader("Add an author manually")
 
 campaign_options = {
@@ -216,28 +203,13 @@ with st.form("author_form"):
     profile_url = st.text_input("Author profile URL")
     source_url = st.text_input("Discovery source URL")
 
-    book_titles = st.text_area(
-        "Book titles",
-        help="Enter one book title per line."
-    )
-
-    book_descriptions = st.text_area(
-        "Book descriptions",
-        help="Enter one description per line."
-    )
-
-    author_genres = st.text_input(
-        "Genres",
-        placeholder="Romance, Fantasy, Mystery"
-    )
-
+    book_titles = st.text_area("Book titles (one per line)")
+    book_descriptions = st.text_area("Book descriptions (one per line)")
+    author_genres = st.text_input("Genres")
     author_bio = st.text_area("Author biography")
 
     public_email = st.text_input("Public professional email")
-
-    email_source_url = st.text_input(
-        "Where the email was publicly displayed"
-    )
+    email_source_url = st.text_input("Public email source URL")
 
     email_status = st.selectbox(
         "Email verification status",
@@ -249,9 +221,7 @@ with st.form("author_form"):
         ["pending", "qualified", "disqualified"]
     )
 
-    qualification_reason = st.text_area(
-        "Qualification reason"
-    )
+    qualification_reason = st.text_area("Qualification reason")
 
     contact_status = st.selectbox(
         "Contact status",
@@ -268,70 +238,63 @@ with st.form("author_form"):
 
 if save_author:
 
-    if not author_name.strip():
+    clean_name = author_name.strip()
+    clean_profile = profile_url.strip()
+    clean_source = source_url.strip()
+    clean_email = public_email.strip().lower()
+    clean_email_source = email_source_url.strip()
+
+    if not clean_name:
         st.error("Author name is required.")
 
-    elif profile_url and not profile_url.startswith(("https://", "http://")):
+    elif clean_profile and (
+        urlparse(clean_profile).scheme not in ("http", "https")
+        or not urlparse(clean_profile).netloc
+    ):
         st.error("Enter a valid author profile URL.")
 
     else:
         try:
             duplicate = None
 
-            if profile_url.strip():
-                duplicate_result = (
+            if clean_profile:
+                result = (
                     supabase.table("authors")
                     .select("id")
-                    .eq("profile_url", profile_url.strip())
+                    .eq("profile_url", clean_profile)
+                    .eq("owner_id", user_id)
                     .limit(1)
                     .execute()
                 )
 
-                duplicate = (
-                    duplicate_result.data[0]
-                    if duplicate_result.data else None
-                )
+                duplicate = result.data[0] if result.data else None
 
             if duplicate:
-                st.warning(
-                    "This author profile already exists. "
-                    "No duplicate record was created."
-                )
+                st.warning("This author profile already exists.")
 
             else:
-                titles = [
-                    x.strip()
-                    for x in book_titles.splitlines()
-                    if x.strip()
-                ]
-
-                descriptions = [
-                    x.strip()
-                    for x in book_descriptions.splitlines()
-                    if x.strip()
-                ]
-
-                genres = [
-                    x.strip()
-                    for x in author_genres.split(",")
-                    if x.strip()
-                ]
-
-                email = public_email.strip().lower()
-
                 author_data = {
                     "owner_id": user_id,
-                    "name": author_name.strip(),
-                    "profile_url": profile_url.strip() or None,
-                    "source_url": source_url.strip() or None,
-                    "book_titles": titles,
-                    "book_descriptions": descriptions,
-                    "genres": genres,
+                    "name": clean_name,
+                    "profile_url": clean_profile or None,
+                    "source_url": clean_source or None,
+                    "book_titles": [
+                        x.strip() for x in book_titles.splitlines()
+                        if x.strip()
+                    ],
+                    "book_descriptions": [
+                        x.strip() for x in book_descriptions.splitlines()
+                        if x.strip()
+                    ],
+                    "genres": [
+                        x.strip() for x in author_genres.split(",")
+                        if x.strip()
+                    ],
                     "author_bio": author_bio.strip(),
-                    "email": email or None,
-                    "public_email": email or None,
-                    "email_source": email_source_url.strip() or None,
-                    "email_source_url": email_source_url.strip() or None,
+                    "email": clean_email or None,
+                    "public_email": clean_email or None,
+                    "email_source": clean_email_source or None,
+                    "email_source_url": clean_email_source or None,
                     "email_status": email_status,
                     "qualification_status": qualification_status,
                     "qualification_reason": qualification_reason.strip(),
@@ -350,15 +313,11 @@ if save_author:
             st.error(f"Could not save author: {e}")
 
 
-st.divider()
-
 # AUTHOR DATABASE
+st.divider()
 st.subheader("Your author database")
 
-search_term = st.text_input(
-    "Search authors",
-    placeholder="Search by name or email..."
-)
+search_term = st.text_input("Search authors")
 
 filter_status = st.selectbox(
     "Filter by qualification",
@@ -366,19 +325,16 @@ filter_status = st.selectbox(
 )
 
 try:
-    author_result = (
+    authors = (
         supabase.table("authors")
         .select("*")
         .eq("owner_id", user_id)
         .order("created_at", desc=True)
         .execute()
-    )
+    ).data or []
 
-    authors = author_result.data or []
-
-    if search_term:
-        term = search_term.lower()
-
+    if search_term.strip():
+        term = search_term.strip().lower()
         authors = [
             a for a in authors
             if term in (a.get("name") or "").lower()
@@ -394,26 +350,23 @@ try:
     st.write(f"**{len(authors)} author records found**")
 
     for author in authors:
-        with st.expander(
-            author.get("name") or "Unnamed author"
-        ):
-            st.write("Profile:", author.get("profile_url") or "Not provided")
-            st.write("Email:", author.get("public_email") or "Not provided")
+        with st.expander(author.get("name") or "Unnamed author"):
+            st.write("Profile:", author.get("profile_url"))
+            st.write("Email:", author.get("public_email"))
             st.write("Email status:", author.get("email_status"))
             st.write("Qualification:", author.get("qualification_status"))
             st.write("Contact status:", author.get("contact_status"))
-            st.write("Biography:", author.get("author_bio") or "Not provided")
-            st.write("Books:", author.get("book_titles") or [])
-            st.write("Genres:", author.get("genres") or [])
-            st.write("Research source:", author.get("source_url") or "Not provided")
+            st.write("Biography:", author.get("author_bio"))
+            st.write("Books:", author.get("book_titles"))
+            st.write("Genres:", author.get("genres"))
+            st.write("Source:", author.get("source_url"))
 
 except Exception as e:
     st.error(f"Could not load authors: {e}")
 
 
-st.divider()
-
 # STATISTICS
+st.divider()
 st.subheader("Statistics")
 
 try:
@@ -424,24 +377,20 @@ try:
         .execute()
     ).data or []
 
-    col1, col2, col3 = st.columns(3)
+    a, b, c = st.columns(3)
 
-    col1.metric("Authors discovered", len(all_authors))
+    a.metric("Authors discovered", len(all_authors))
 
-    col2.metric(
+    b.metric(
         "Qualified",
-        sum(
-            1 for a in all_authors
-            if a.get("qualification_status") == "qualified"
-        )
+        sum(1 for x in all_authors
+            if x.get("qualification_status") == "qualified")
     )
 
-    col3.metric(
+    c.metric(
         "Emails sent",
-        sum(
-            1 for a in all_authors
-            if a.get("contact_status") == "sent"
-        )
+        sum(1 for x in all_authors
+            if x.get("contact_status") == "sent")
     )
 
 except Exception as e:
@@ -449,8 +398,7 @@ except Exception as e:
 
 
 st.divider()
-
 st.caption(
-    "Author discovery, automated research and email sending "
+    "Automated author discovery, research and email sending "
     "are not connected yet."
 )
