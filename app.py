@@ -1,11 +1,8 @@
 
 import streamlit as st
 import requests
-import re
 import time
-from bs4 import BeautifulSoup
-from urllib.parse import urlparse, urljoin
-from urllib.robotparser import RobotFileParser
+from urllib.parse import urlparse
 from supabase import create_client
 
 st.set_page_config(
@@ -17,14 +14,11 @@ st.set_page_config(
 st.title("📚 Readers Society")
 st.caption("Author Outreach Management Dashboard")
 
-USER_AGENT = "ReadersSocietyResearchBot/1.0"
-REQUEST_TIMEOUT = 20
-MAX_PAGES_PER_RUN = 3
-
-BOOKLIFE_START = (
-    "https://booklife.com/project-browse/"
-    "adult/fiction-mystery-thriller/104"
-)
+USER_AGENT = "ReadersSocietyResearch/1.0"
+OPEN_LIBRARY_API = "https://openlibrary.org/search.json"
+REQUEST_TIMEOUT = 30
+RESULTS_PER_PAGE = 50
+PAGES_PER_RUN = 3
 
 # DATABASE CONNECTION
 try:
@@ -59,9 +53,11 @@ if (
             st.session_state.access_token,
             st.session_state.refresh_token
         )
+
         current_user = supabase.auth.get_user().user
 
         updated_session = supabase.auth.get_session()
+
         if updated_session:
             save_session(updated_session)
 
@@ -79,7 +75,10 @@ if current_user is None:
     with tab1:
         with st.form("login_form"):
             email = st.text_input("Email")
-            password = st.text_input("Password", type="password")
+            password = st.text_input(
+                "Password",
+                type="password"
+            )
             login = st.form_submit_button("Sign in")
 
         if login:
@@ -101,7 +100,10 @@ if current_user is None:
     with tab2:
         with st.form("signup_form"):
             new_email = st.text_input("Email")
-            new_password = st.text_input("Password", type="password")
+            new_password = st.text_input(
+                "Password",
+                type="password"
+            )
             signup = st.form_submit_button("Create account")
 
         if signup:
@@ -115,7 +117,9 @@ if current_user is None:
                     save_session(result.session)
                     st.rerun()
                 else:
-                    st.success("Verify your email, then sign in.")
+                    st.success(
+                        "Verify your email, then sign in."
+                    )
 
             except Exception as e:
                 st.error(f"Registration failed: {e}")
@@ -164,7 +168,11 @@ st.header("Campaigns")
 
 with st.expander("Create a new campaign"):
     with st.form("campaign_form"):
-        platform_url = st.text_input("Platform or website URL")
+
+        platform_url = st.text_input(
+            "Platform or website URL"
+        )
+
         platform_name = st.text_input("Platform name")
 
         daily_target = st.number_input(
@@ -180,8 +188,12 @@ with st.expander("Create a new campaign"):
             clean_url = platform_url.strip()
             parsed = urlparse(clean_url)
 
-            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            if (
+                parsed.scheme not in ("http", "https")
+                or not parsed.netloc
+            ):
                 st.error("Enter a valid website URL.")
+
             else:
                 try:
                     supabase.table("campaigns").insert({
@@ -201,212 +213,167 @@ with st.expander("Create a new campaign"):
 
 for campaign in campaigns:
     with st.expander(
-        campaign.get("platform_name") or campaign["platform_url"]
+        campaign.get("platform_name")
+        or campaign["platform_url"]
     ):
         st.write("Website:", campaign["platform_url"])
         st.write("Daily target:", campaign["daily_target"])
         st.write("Status:", campaign["status"])
 
 
-# DISCOVERY ENGINE
-def fetch_page(url):
+# OPEN LIBRARY CONNECTOR
+def search_open_library(page):
+    params = {
+        "q": "subject:mystery OR subject:thriller",
+        "fields": (
+            "key,title,author_key,author_name,"
+            "first_publish_year,subject"
+        ),
+        "limit": RESULTS_PER_PAGE,
+        "page": page
+    }
+
     response = requests.get(
-        url,
-        headers={"User-Agent": USER_AGENT},
+        OPEN_LIBRARY_API,
+        params=params,
+        headers={
+            "User-Agent": USER_AGENT
+        },
         timeout=REQUEST_TIMEOUT
     )
 
     response.raise_for_status()
-    return response.text
+
+    return response.json()
 
 
-def check_robots(url):
-    parsed = urlparse(url)
-    robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
+def discover_open_library():
 
-    response = requests.get(
-        robots_url,
-        headers={"User-Agent": USER_AGENT},
-        timeout=REQUEST_TIMEOUT
-    )
+    authors_found = {}
 
-    if response.status_code == 404:
-        return True
-
-    response.raise_for_status()
-
-    parser = RobotFileParser()
-    parser.set_url(robots_url)
-    parser.parse(response.text.splitlines())
-
-    return parser.can_fetch(USER_AGENT, url)
-
-
-def extract_booklife_entries(html, page_url):
-    soup = BeautifulSoup(html, "html.parser")
-    entries = []
-
-    headings = soup.find_all(["h2", "h3", "h4"])
-
-    for heading in headings:
-
-        title = heading.get_text(" ", strip=True)
-
-        if not title or len(title) < 2:
-            continue
-
-        container = heading
-
-        for _ in range(4):
-            if container.parent:
-                container = container.parent
-
-            text = container.get_text(" ", strip=True)
-
-            if re.search(r"\bby\s+", text, re.I):
-                break
-
-        text = container.get_text(" ", strip=True)
-
-        author_match = re.search(
-            r"\bby\s+(.+?)(?=\s{2,}|$)",
-            text,
-            re.I
-        )
-
-        if not author_match:
-            continue
-
-        author_name = author_match.group(1).strip()
-
-        author_name = re.split(
-            r"\b(?:more|read more)\b",
-            author_name,
-            flags=re.I
-        )[0].strip()
-
-        if not author_name or len(author_name) > 100:
-            continue
-
-        heading_link = heading.find("a", href=True)
-
-        book_url = None
-
-        if heading_link:
-            book_url = urljoin(
-                page_url,
-                heading_link["href"]
-            )
-
-        description = text
-
-        if title in description:
-            description = description.split(title, 1)[-1]
-
-        description = re.sub(
-            r"^\s*by\s+" + re.escape(author_name),
-            "",
-            description,
-            flags=re.I
-        ).strip()
-
-        entries.append({
-            "name": author_name,
-            "title": title,
-            "description": description[:3000],
-            "source_url": page_url,
-            "book_url": book_url
-        })
-
-    # Remove repeated entries from the same page
-    unique = {}
-
-    for entry in entries:
-        key = (
-            entry["name"].lower(),
-            entry["title"].lower()
-        )
-        unique[key] = entry
-
-    return list(unique.values())
-
-
-def discover_booklife():
-    pages_to_visit = [BOOKLIFE_START]
-    visited = set()
-    discoveries = []
+    pages_checked = 0
+    total_books_found = 0
     errors = []
 
-    while pages_to_visit and len(visited) < MAX_PAGES_PER_RUN:
-
-        page_url = pages_to_visit.pop(0)
-
-        if page_url in visited:
-            continue
-
-        visited.add(page_url)
+    for page in range(1, PAGES_PER_RUN + 1):
 
         try:
-            if not check_robots(page_url):
-                errors.append(
-                    f"Robots policy disallows access to {page_url}"
+            data = search_open_library(page)
+
+            documents = data.get("docs", [])
+
+            pages_checked += 1
+            total_books_found += len(documents)
+
+            for book in documents:
+
+                names = book.get("author_name") or []
+                keys = book.get("author_key") or []
+
+                if not isinstance(names, list):
+                    continue
+
+                if not isinstance(keys, list):
+                    continue
+
+                if not book.get("title"):
+                    continue
+
+                work_key = book.get("key")
+
+                if not work_key:
+                    continue
+
+                work_url = (
+                    "https://openlibrary.org"
+                    + work_key
                 )
-                continue
 
-            html = fetch_page(page_url)
+                subjects = book.get("subject") or []
 
-            entries = extract_booklife_entries(
-                html,
-                page_url
-            )
+                if not isinstance(subjects, list):
+                    subjects = []
 
-            discoveries.extend(entries)
+                for index, author_key in enumerate(keys):
 
-            soup = BeautifulSoup(html, "html.parser")
+                    if index >= len(names):
+                        continue
 
-            for link in soup.find_all("a", href=True):
+                    author_name = str(names[index]).strip()
 
-                next_url = urljoin(
-                    page_url,
-                    link["href"]
-                )
+                    if not author_name:
+                        continue
 
-                parsed = urlparse(next_url)
+                    if not author_key.startswith("OL"):
+                        continue
 
-                if (
-                    parsed.netloc == "booklife.com"
-                    and "/project-browse/" in parsed.path
-                    and next_url not in visited
-                    and next_url not in pages_to_visit
-                ):
-                    pages_to_visit.append(next_url)
+                    author_url = (
+                        "https://openlibrary.org/authors/"
+                        + author_key
+                    )
 
-            time.sleep(1.5)
+                    if author_key not in authors_found:
+
+                        authors_found[author_key] = {
+                            "name": author_name,
+                            "profile_url": author_url,
+                            "books": [],
+                            "subjects": set(),
+                            "work_urls": []
+                        }
+
+                    record = authors_found[author_key]
+
+                    if book["title"] not in record["books"]:
+                        record["books"].append(
+                            book["title"]
+                        )
+
+                    if work_url not in record["work_urls"]:
+                        record["work_urls"].append(
+                            work_url
+                        )
+
+                    for subject in subjects:
+                        if isinstance(subject, str):
+                            record["subjects"].add(subject)
+
+            if page < PAGES_PER_RUN:
+                time.sleep(1.2)
 
         except Exception as e:
-            errors.append(f"{page_url}: {str(e)}")
+            errors.append(
+                f"Page {page}: {str(e)}"
+            )
 
-    return discoveries, errors, len(visited)
+            break
+
+    return (
+        authors_found,
+        pages_checked,
+        total_books_found,
+        errors
+    )
 
 
-# PLATFORM DISCOVERY INTERFACE
+# PLATFORM DISCOVERY
 st.divider()
 st.header("Automatic Platform Discovery")
 
 st.write(
     "Enter a platform name or domain. "
-    "The system selects the available platform connector."
+    "The system will select its available connector."
 )
 
 with st.form("discovery_form"):
 
     platform_input = st.text_input(
         "Platform",
-        placeholder="booklife.com"
+        placeholder="openlibrary.org"
     )
 
     discovery_campaign = st.selectbox(
-        "Save discoveries under campaign",
+        "Campaign",
         ["None"] + list(campaign_options.keys())
     )
 
@@ -424,20 +391,35 @@ if start_discovery:
     platform = platform.split("/")[0].strip()
 
     if not platform:
-        st.error("Enter a platform name or domain.")
 
-    elif platform not in ("booklife.com", "www.booklife.com"):
+        st.error("Enter a platform.")
+
+    elif platform not in (
+        "openlibrary.org",
+        "www.openlibrary.org"
+    ):
+
         st.warning(
-            "This platform does not have a connected discovery "
-            "connector yet. BookLife is the first supported source."
+            "This platform does not have a connected "
+            "discovery connector yet."
         )
 
     else:
-        st.info("Connecting to BookLife...")
 
-        with st.spinner("Discovering author and book listings..."):
+        st.info(
+            "Connecting to Open Library..."
+        )
 
-            discoveries, errors, pages_checked = discover_booklife()
+        with st.spinner(
+            "Searching books and identifying authors..."
+        ):
+
+            (
+                discovered_authors,
+                pages_checked,
+                books_found,
+                errors
+            ) = discover_open_library()
 
         saved_count = 0
         duplicate_count = 0
@@ -447,64 +429,90 @@ if start_discovery:
             discovery_campaign
         )
 
-        for item in discoveries:
+        progress = st.progress(0)
+
+        total = len(discovered_authors)
+
+        for index, (author_key, author) in enumerate(
+            discovered_authors.items()
+        ):
 
             try:
+
                 existing = (
                     supabase.table("authors")
                     .select("id")
                     .eq("owner_id", user_id)
-                    .eq("name", item["name"])
+                    .eq("profile_url", author["profile_url"])
                     .limit(1)
                     .execute()
                 ).data or []
 
                 if existing:
+
                     duplicate_count += 1
-                    continue
 
-                author_data = {
-                    "owner_id": user_id,
-                    "name": item["name"],
-                    "profile_url": None,
-                    "source_url": item["source_url"],
-                    "book_titles": [item["title"]],
-                    "book_descriptions": [
-                        item["description"]
-                    ],
-                    "genres": ["Mystery/Thriller"],
-                    "email": None,
-                    "public_email": None,
-                    "email_status": "unknown",
-                    "qualification_status": "pending",
-                    "qualification_reason": (
-                        "Discovered from BookLife. "
-                        "Requires further research."
-                    ),
-                    "contact_status": "discovered",
-                    "campaign_id": selected_campaign_id,
-                    "research_data": {
-                        "book_page_url": item["book_url"],
-                        "discovery_platform": "BookLife"
+                else:
+
+                    books = author["books"][:20]
+                    subjects = sorted(
+                        author["subjects"]
+                    )[:50]
+
+                    author_data = {
+                        "owner_id": user_id,
+                        "name": author["name"],
+                        "profile_url": author["profile_url"],
+                        "source_url": (
+                            author["work_urls"][0]
+                            if author["work_urls"]
+                            else "https://openlibrary.org"
+                        ),
+                        "book_titles": books,
+                        "book_descriptions": [],
+                        "genres": subjects,
+                        "author_bio": "",
+                        "email": None,
+                        "public_email": None,
+                        "email_status": "unknown",
+                        "qualification_status": "pending",
+                        "qualification_reason": (
+                            "Discovered through Open Library. "
+                            "Further author research and "
+                            "qualification are required."
+                        ),
+                        "contact_status": "discovered",
+                        "campaign_id": selected_campaign_id,
+                        "research_data": {
+                            "platform": "Open Library",
+                            "author_key": author_key,
+                            "work_urls": author["work_urls"][:20],
+                            "subjects": subjects
+                        }
                     }
-                }
 
-                supabase.table("authors").insert(
-                    author_data
-                ).execute()
+                    supabase.table("authors").insert(
+                        author_data
+                    ).execute()
 
-                saved_count += 1
+                    saved_count += 1
 
             except Exception:
                 skipped_count += 1
 
-        st.success("Discovery run completed.")
+            if total:
+                progress.progress(
+                    (index + 1) / total
+                )
 
-        col1, col2, col3 = st.columns(3)
+        st.success("Discovery run completed!")
 
-        col1.metric("Pages checked", pages_checked)
-        col2.metric("Authors saved", saved_count)
-        col3.metric("Duplicates", duplicate_count)
+        a, b, c, d = st.columns(4)
+
+        a.metric("Pages checked", pages_checked)
+        b.metric("Books found", books_found)
+        c.metric("Authors saved", saved_count)
+        d.metric("Duplicates", duplicate_count)
 
         if skipped_count:
             st.warning(
@@ -512,14 +520,17 @@ if start_discovery:
             )
 
         if errors:
+
             with st.expander("Discovery errors"):
+
                 for error in errors:
                     st.write(error)
 
-        if not discoveries:
+        if not discovered_authors:
+
             st.warning(
-                "No author records were extracted. "
-                "The page structure may need connector adjustments."
+                "No authors were discovered. "
+                "Check the API response or try again later."
             )
 
 
@@ -534,13 +545,24 @@ with st.form("author_form"):
     profile_url = st.text_input("Author profile URL")
     source_url = st.text_input("Discovery source URL")
 
-    book_titles = st.text_area("Book titles (one per line)")
-    book_descriptions = st.text_area("Book descriptions (one per line)")
+    book_titles = st.text_area(
+        "Book titles (one per line)"
+    )
+
+    book_descriptions = st.text_area(
+        "Book descriptions (one per line)"
+    )
+
     author_genres = st.text_input("Genres")
     author_bio = st.text_area("Author biography")
 
-    public_email = st.text_input("Public professional email")
-    email_source_url = st.text_input("Public email source URL")
+    public_email = st.text_input(
+        "Public professional email"
+    )
+
+    email_source_url = st.text_input(
+        "Public email source URL"
+    )
 
     email_status = st.selectbox(
         "Email verification status",
@@ -552,19 +574,31 @@ with st.form("author_form"):
         ["pending", "qualified", "disqualified"]
     )
 
-    qualification_reason = st.text_area("Qualification reason")
+    qualification_reason = st.text_area(
+        "Qualification reason"
+    )
 
     contact_status = st.selectbox(
         "Contact status",
-        ["discovered", "researched", "ready", "sent", "replied", "skipped"]
+        [
+            "discovered",
+            "researched",
+            "ready",
+            "sent",
+            "replied",
+            "skipped"
+        ]
     )
 
     selected_campaign = st.selectbox(
         "Campaign",
-        ["None"] + list(campaign_options.keys())
+        ["None"] + list(campaign_options.keys()),
+        key="manual_campaign"
     )
 
-    save_author = st.form_submit_button("Save author")
+    save_author = st.form_submit_button(
+        "Save author"
+    )
 
 
 if save_author:
@@ -576,19 +610,24 @@ if save_author:
     clean_email_source = email_source_url.strip()
 
     if not clean_name:
+
         st.error("Author name is required.")
 
     elif clean_profile and (
         urlparse(clean_profile).scheme not in ("http", "https")
         or not urlparse(clean_profile).netloc
     ):
+
         st.error("Enter a valid author profile URL.")
 
     else:
+
         try:
+
             duplicate = None
 
             if clean_profile:
+
                 result = (
                     supabase.table("authors")
                     .select("id")
@@ -598,27 +637,38 @@ if save_author:
                     .execute()
                 )
 
-                duplicate = result.data[0] if result.data else None
+                duplicate = (
+                    result.data[0]
+                    if result.data
+                    else None
+                )
 
             if duplicate:
-                st.warning("This author profile already exists.")
+
+                st.warning(
+                    "This author profile already exists."
+                )
 
             else:
+
                 author_data = {
                     "owner_id": user_id,
                     "name": clean_name,
                     "profile_url": clean_profile or None,
                     "source_url": clean_source or None,
                     "book_titles": [
-                        x.strip() for x in book_titles.splitlines()
+                        x.strip()
+                        for x in book_titles.splitlines()
                         if x.strip()
                     ],
                     "book_descriptions": [
-                        x.strip() for x in book_descriptions.splitlines()
+                        x.strip()
+                        for x in book_descriptions.splitlines()
                         if x.strip()
                     ],
                     "genres": [
-                        x.strip() for x in author_genres.split(",")
+                        x.strip()
+                        for x in author_genres.split(",")
                         if x.strip()
                     ],
                     "author_bio": author_bio.strip(),
@@ -630,18 +680,26 @@ if save_author:
                     "qualification_status": qualification_status,
                     "qualification_reason": qualification_reason.strip(),
                     "contact_status": contact_status,
-                    "campaign_id": campaign_options.get(selected_campaign)
+                    "campaign_id": campaign_options.get(
+                        selected_campaign
+                    )
                 }
 
                 supabase.table("authors").insert(
                     author_data
                 ).execute()
 
-                st.success("Author saved successfully!")
+                st.success(
+                    "Author saved successfully!"
+                )
+
                 st.rerun()
 
         except Exception as e:
-            st.error(f"Could not save author: {e}")
+
+            st.error(
+                f"Could not save author: {e}"
+            )
 
 
 # AUTHOR DATABASE
@@ -656,6 +714,7 @@ filter_status = st.selectbox(
 )
 
 try:
+
     authors = (
         supabase.table("authors")
         .select("*")
@@ -665,7 +724,9 @@ try:
     ).data or []
 
     if search_term.strip():
+
         term = search_term.strip().lower()
+
         authors = [
             a for a in authors
             if term in (a.get("name") or "").lower()
@@ -673,64 +734,56 @@ try:
         ]
 
     if filter_status != "All":
+
         authors = [
             a for a in authors
             if a.get("qualification_status") == filter_status
         ]
 
-    st.write(f"**{len(authors)} author records found**")
+    st.write(
+        f"**{len(authors)} author records found**"
+    )
 
     for author in authors:
-        with st.expander(author.get("name") or "Unnamed author"):
-            st.write("Profile:", author.get("profile_url"))
-            st.write("Email:", author.get("public_email"))
-            st.write("Email status:", author.get("email_status"))
-            st.write("Qualification:", author.get("qualification_status"))
-            st.write("Contact status:", author.get("contact_status"))
-            st.write("Biography:", author.get("author_bio"))
-            st.write("Books:", author.get("book_titles"))
-            st.write("Genres:", author.get("genres"))
-            st.write("Source:", author.get("source_url"))
 
-except Exception as e:
-    st.error(f"Could not load authors: {e}")
+        with st.expander(
+            author.get("name") or "Unnamed author"
+        ):
 
+            st.write(
+                "Profile:",
+                author.get("profile_url")
+            )
 
-# STATISTICS
-st.divider()
-st.subheader("Statistics")
+            st.write(
+                "Email:",
+                author.get("public_email")
+            )
 
-try:
-    all_authors = (
-        supabase.table("authors")
-        .select("id, qualification_status, contact_status")
-        .eq("owner_id", user_id)
-        .execute()
-    ).data or []
+            st.write(
+                "Email status:",
+                author.get("email_status")
+            )
 
-    a, b, c = st.columns(3)
+            st.write(
+                "Qualification:",
+                author.get("qualification_status")
+            )
 
-    a.metric("Authors discovered", len(all_authors))
+            st.write(
+                "Contact status:",
+                author.get("contact_status")
+            )
 
-    b.metric(
-        "Qualified",
-        sum(1 for x in all_authors
-            if x.get("qualification_status") == "qualified")
-    )
+            st.write(
+                "Biography:",
+                author.get("author_bio")
+            )
 
-    c.metric(
-        "Emails sent",
-        sum(1 for x in all_authors
-            if x.get("contact_status") == "sent")
-    )
+            st.write(
+                "Books:",
+                author.get("book_titles")
+            )
 
-except Exception as e:
-    st.error(f"Statistics error: {e}")
-
-
-st.divider()
-st.caption(
-    "BookLife discovery connector: initial version. "
-    "Other platform connectors and automated research/email "
-    "workflows are not connected yet."
-)
+            st.write(
+          
