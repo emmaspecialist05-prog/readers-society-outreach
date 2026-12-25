@@ -1,6 +1,8 @@
+import re
 import streamlit as st
 import requests
 import time
+from datetime import datetime, timezone
 from urllib.parse import urlparse
 from supabase import create_client
 
@@ -277,6 +279,96 @@ def discover_open_library():
     return authors_found, pages_checked, total_books_found, errors
 
 
+# AUTHOR RESEARCH CONNECTOR
+def open_library_json(url):
+    response = requests.get(
+        url,
+        headers={"User-Agent": USER_AGENT},
+        timeout=REQUEST_TIMEOUT
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def clean_open_library_text(value):
+    if isinstance(value, dict):
+        value = value.get("value") or value.get("text") or ""
+    if isinstance(value, list):
+        value = "; ".join(str(item) for item in value if item)
+    return str(value).strip() if value else ""
+
+
+def research_open_library_author(author_record):
+    research_data = author_record.get("research_data") or {}
+    if not isinstance(research_data, dict):
+        research_data = {}
+
+    author_key = research_data.get("author_key")
+    if not author_key:
+        match = re.search(
+            r"/authors/(OL[A-Za-z0-9]+)",
+            author_record.get("profile_url") or ""
+        )
+        author_key = match.group(1) if match else None
+
+    if not author_key:
+        raise ValueError("Open Library author ID was not found.")
+
+    author_data = open_library_json(
+        f"https://openlibrary.org/authors/{author_key}.json"
+    )
+
+    biography = clean_open_library_text(author_data.get("bio"))
+    author_links = author_data.get("links") or []
+    if not isinstance(author_links, list):
+        author_links = []
+
+    descriptions = []
+    work_urls = research_data.get("work_urls") or []
+    if not isinstance(work_urls, list):
+        work_urls = []
+
+    for work_url in work_urls[:3]:
+        match = re.search(r"/works/(OL[A-Za-z0-9]+)", str(work_url))
+        if not match:
+            continue
+
+        work_key = match.group(1)
+        try:
+            work_data = open_library_json(
+                f"https://openlibrary.org/works/{work_key}.json"
+            )
+            description = clean_open_library_text(
+                work_data.get("description")
+            )
+            if description and description not in descriptions:
+                descriptions.append(description)
+            time.sleep(0.25)
+        except Exception:
+            continue
+
+    research_data.update({
+        "author_key": author_key,
+        "author_links": author_links,
+        "research_status": "completed",
+        "research_source": f"https://openlibrary.org/authors/{author_key}.json",
+        "researched_at": datetime.now(timezone.utc).isoformat()
+    })
+
+    update_data = {
+        "research_data": research_data,
+        "last_researched_at": datetime.now(timezone.utc).isoformat()
+    }
+
+    if biography:
+        update_data["author_bio"] = biography
+
+    if descriptions:
+        update_data["book_descriptions"] = descriptions
+
+    return update_data, bool(biography), len(descriptions)
+
+
 # PLATFORM DISCOVERY
 st.divider()
 st.header("Automatic Platform Discovery")
@@ -413,6 +505,92 @@ if start_discovery:
                 "No authors were discovered. "
                 "Check the API response or try again later."
             )
+
+
+# AUTHOR RESEARCH
+st.divider()
+st.header("Author Research")
+st.write(
+    "Research saved Open Library authors for available biographies, "
+    "book descriptions, and author links."
+)
+
+if st.button("Research up to 5 authors"):
+    try:
+        research_candidates = (
+            supabase.table("authors")
+            .select("*")
+            .eq("owner_id", user_id)
+            .order("created_at", desc=False)
+            .execute()
+        ).data or []
+
+        pending_research = []
+        for record in research_candidates:
+            data = record.get("research_data") or {}
+            if not isinstance(data, dict):
+                data = {}
+
+            profile = record.get("profile_url") or ""
+            is_open_library = (
+                "openlibrary.org/authors/" in profile
+                or data.get("platform") == "Open Library"
+            )
+            already_researched = data.get("research_status") == "completed"
+
+            if is_open_library and not already_researched:
+                pending_research.append(record)
+
+        if not pending_research:
+            st.info("There are no pending Open Library authors to research.")
+        else:
+            batch = pending_research[:5]
+            progress = st.progress(0)
+            researched_count = 0
+            biography_count = 0
+            description_count = 0
+            research_errors = []
+
+            with st.spinner("Researching author records..."):
+                for index, record in enumerate(batch):
+                    try:
+                        update_data, has_bio, description_total = (
+                            research_open_library_author(record)
+                        )
+
+                        (
+                            supabase.table("authors")
+                            .update(update_data)
+                            .eq("id", record["id"])
+                            .eq("owner_id", user_id)
+                            .execute()
+                        )
+
+                        researched_count += 1
+                        if has_bio:
+                            biography_count += 1
+                        description_count += description_total
+
+                    except Exception as e:
+                        research_errors.append(
+                            f"{record.get('name') or 'Unnamed author'}: {e}"
+                        )
+
+                    progress.progress((index + 1) / len(batch))
+
+            st.success(f"Research completed for {researched_count} authors.")
+            col1, col2, col3 = st.columns(3)
+            col1.metric("Authors researched", researched_count)
+            col2.metric("Biographies found", biography_count)
+            col3.metric("Book descriptions found", description_count)
+
+            if research_errors:
+                with st.expander("Research errors"):
+                    for error in research_errors:
+                        st.write(error)
+
+    except Exception as e:
+        st.error(f"Author research failed: {e}")
 
 
 # AUTHOR MANAGEMENT
@@ -579,6 +757,10 @@ try:
             st.write("Contact status:", author.get("contact_status"))
             st.write("Biography:", author.get("author_bio"))
             st.write("Books:", author.get("book_titles"))
+            st.write("Book descriptions:", author.get("book_descriptions"))
+            research_data = author.get("research_data") or {}
+            if isinstance(research_data, dict):
+                st.write("Author links:", research_data.get("author_links") or [])
             st.write("Genres:", author.get("genres"))
             st.write("Source:", author.get("source_url"))
 
@@ -625,7 +807,7 @@ except Exception as e:
 st.divider()
 st.caption(
     "Open Library discovery connector is active. "
-    "Author biographies, professional email research, "
-    "email verification and automated outreach "
-    "are not connected yet."
+    "Author biography and book-description research is available. "
+    "Public professional email research, email verification, "
+    "and automated outreach are not connected yet."
 )
