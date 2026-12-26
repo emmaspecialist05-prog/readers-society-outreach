@@ -847,16 +847,34 @@ Requirements:
         model="openai/gpt-oss-20b",
         messages=[{"role": "user", "content": prompt}],
         temperature=0.6,
-        max_tokens=500
+        max_tokens=700
     )
     content = (response.choices[0].message.content or "").strip()
-    if "SUBJECT:" not in content or "MESSAGE:" not in content:
-        raise ValueError("The AI did not return the expected subject and message format. Please retry.")
-    subject_part, message_part = content.split("MESSAGE:", 1)
-    subject = subject_part.split("SUBJECT:", 1)[1].strip().splitlines()[0].strip()
-    body = message_part.strip()
-    if not subject or not body:
-        raise ValueError("The generated invitation was empty. Please retry.")
+    if not content:
+        raise ValueError("The AI returned an empty response. Please try again.")
+
+    # Accept common heading variations instead of requiring exact uppercase labels.
+    cleaned = content.replace("```text", "").replace("```markdown", "").replace("```", "").strip()
+    subject_match = re.search(r"(?im)^\s*(?:\*\*)?(?:subject|email subject)\s*:?\s*(?:\*\*)?(.+?)\s*$", cleaned)
+    message_match = re.search(r"(?im)^\s*(?:\*\*)?(?:message|email body|body)\s*:?\s*(?:\*\*)?\s*", cleaned)
+
+    subject = subject_match.group(1).strip().strip("*\"'") if subject_match else ""
+    if message_match:
+        body = cleaned[message_match.end():].strip()
+    elif subject_match:
+        # If the model gives a subject but omits a MESSAGE heading, use the text after the subject line.
+        body = cleaned[subject_match.end():].strip()
+    else:
+        # Some models ignore formatting instructions. Keep their email text and create a safe subject.
+        body = cleaned
+
+    body = re.sub(r"(?im)^\s*(?:subject|email subject)\s*:?\s*.*$", "", body).strip()
+    body = re.sub(r"(?im)^\s*(?:message|email body|body)\s*:?\s*", "", body).strip()
+    if not subject:
+        first_book = str(books[0]).strip() if books else ""
+        subject = f"An invitation to discuss {first_book}" if first_book else "Invitation to a Readers Society author discussion"
+    if not body:
+        raise ValueError("The AI response did not contain an invitation message. Please retry.")
     return {"subject": subject[:180], "body": body[:6000],
             "generated_at": datetime.now(timezone.utc).isoformat(), "status": "draft"}
 
