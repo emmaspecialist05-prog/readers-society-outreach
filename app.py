@@ -806,6 +806,109 @@ if st.button("Qualify up to 25 authors"):
     except Exception as e:
         st.error(f"Qualification failed: {e}")
 
+# AUTHOR INVITATION GENERATOR
+# Drafts are saved inside authors.research_data to avoid requiring a database migration.
+def generate_author_invitation(record):
+    api_key = st.secrets.get("GROQ_API_KEY", "")
+    if not api_key:
+        raise ValueError("GROQ_API_KEY is missing from Streamlit Secrets.")
+
+    books = record.get("book_titles") or []
+    descriptions = record.get("book_descriptions") or []
+    genres = record.get("genres") or []
+    bio = (record.get("author_bio") or "")[:1800]
+    data = record.get("research_data") or {}
+    web_data = data.get("groq_web_search") or {} if isinstance(data, dict) else {}
+    website = web_data.get("official_website") if isinstance(web_data, dict) else None
+
+    prompt = f"""Write a warm, professional, individually personalised invitation from Emmanuel to an author for Readers Society, a proposed virtual author spotlight and reader discussion.
+
+AUTHOR FACTS (use only what is supplied; never invent details):
+Name: {record.get('name') or 'Author'}
+Books: {', '.join(str(x) for x in books[:5]) or 'Not available'}
+Genres: {', '.join(str(x) for x in genres[:5]) or 'Not available'}
+Biography: {bio or 'Not available'}
+Book descriptions: {' | '.join(str(x)[:500] for x in descriptions[:2]) or 'Not available'}
+Official website: {website or 'Not available'}
+
+Requirements:
+- Return exactly two sections: SUBJECT: on one line, then MESSAGE: and the email body.
+- Keep the email around 120-170 words.
+- Mention one specific supplied book, genre, or genuine biographical detail naturally. If no specific detail is available, do not pretend to know their work.
+- Explain that Readers Society is developing virtual author spotlight/discussion sessions where an author can introduce their work and speak with readers.
+- Ask whether they would be interested in learning more; do not imply they have already been selected or booked.
+- Do not invent a date, time, meeting platform, audience size, fee, payment, sales, reviews, or promotional guarantees.
+- Do not claim to have read the book unless the supplied description gives enough detail to refer to it accurately.
+- Tone: thoughtful, concise, human, non-pushy. No emojis, exaggerated praise, or generic flattery.
+- Sign off: Best,\nEmmanuel A. Richard
+"""
+    client = Groq(api_key=api_key)
+    response = client.chat.completions.create(
+        model="llama-3.3-70b-versatile",
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.6,
+        max_tokens=500
+    )
+    content = (response.choices[0].message.content or "").strip()
+    if "SUBJECT:" not in content or "MESSAGE:" not in content:
+        raise ValueError("The AI did not return the expected subject and message format. Please retry.")
+    subject_part, message_part = content.split("MESSAGE:", 1)
+    subject = subject_part.split("SUBJECT:", 1)[1].strip().splitlines()[0].strip()
+    body = message_part.strip()
+    if not subject or not body:
+        raise ValueError("The generated invitation was empty. Please retry.")
+    return {"subject": subject[:180], "body": body[:6000],
+            "generated_at": datetime.now(timezone.utc).isoformat(), "status": "draft"}
+
+st.divider()
+st.header("Author Invitation Generator")
+st.write("Create and save a personalised invitation draft for a qualified author. Review and edit it before contacting anyone; this tool does not send emails.")
+try:
+    qualified_authors = (supabase.table("authors").select("*").eq("owner_id", user_id)
+                         .eq("qualification_status", "qualified").order("created_at", desc=True).execute()).data or []
+    if not qualified_authors:
+        st.info("No qualified authors yet. Run Author Qualification first.")
+    else:
+        author_choices = {f"{a.get('name') or 'Unnamed'} — {', '.join((a.get('book_titles') or [])[:1]) or 'No book title'}": a for a in qualified_authors}
+        chosen_label = st.selectbox("Choose a qualified author", list(author_choices.keys()), key="invitation_author_choice")
+        chosen_author = author_choices[chosen_label]
+        st.caption("Contact email: " + str(chosen_author.get("public_email") or chosen_author.get("email") or "Not found"))
+        current_data = chosen_author.get("research_data") or {}
+        if not isinstance(current_data, dict):
+            current_data = {}
+        saved_draft = current_data.get("invitation_draft") or {}
+        if st.button("Generate invitation draft", key="generate_invitation_draft"):
+            try:
+                with st.spinner("Writing a personalised invitation..."):
+                    draft = generate_author_invitation(chosen_author)
+                current_data["invitation_draft"] = draft
+                (supabase.table("authors").update({"research_data": current_data})
+                 .eq("id", chosen_author["id"]).eq("owner_id", user_id).execute())
+                st.success("Invitation draft generated and saved.")
+                st.rerun()
+            except Exception as e:
+                st.error(f"Could not generate the invitation: {e}")
+        if saved_draft:
+            st.text_input("Email subject", value=saved_draft.get("subject", ""), key=f"invitation_subject_edit_{chosen_author['id']}")
+            edited_body = st.text_area("Invitation message", value=saved_draft.get("body", ""), height=260, key=f"invitation_body_edit_{chosen_author['id']}")
+            if st.button("Save my edits", key="save_invitation_edits"):
+                latest_data = chosen_author.get("research_data") or {}
+                if not isinstance(latest_data, dict):
+                    latest_data = {}
+                latest_draft = latest_data.get("invitation_draft") or {}
+                latest_draft.update({
+                    "subject": st.session_state.get(f"invitation_subject_edit_{chosen_author['id']}", "").strip(),
+                    "body": edited_body.strip(), "status": "draft",
+                    "edited_at": datetime.now(timezone.utc).isoformat()
+                })
+                latest_data["invitation_draft"] = latest_draft
+                (supabase.table("authors").update({"research_data": latest_data})
+                 .eq("id", chosen_author["id"]).eq("owner_id", user_id).execute())
+                st.success("Your edited draft has been saved.")
+            st.caption("Saved as a draft only. No email has been sent.")
+except Exception as e:
+    st.error(f"Invitation generator could not load authors: {e}")
+
 # MANUAL AUTHOR MANAGEMENT
 st.divider()
 st.header("Author Management")
@@ -915,4 +1018,4 @@ except Exception as e:
     st.error(f"Statistics error: {e}")
 
 st.divider()
-st.caption("Open Library discovery plus Groq browser search are active. Groq searches public web results; email leads are stored with source URLs and remain unverified. Automated outreach is not connected.")
+st.caption("Open Library discovery, Groq public-web research, evidence-based qualification, and saved invitation drafts are active. Email leads remain unverified. Automated outreach is not connected.")
