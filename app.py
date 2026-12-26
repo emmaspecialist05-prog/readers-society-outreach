@@ -809,72 +809,43 @@ if st.button("Qualify up to 25 authors"):
 # AUTHOR INVITATION GENERATOR
 # Drafts are saved inside authors.research_data to avoid requiring a database migration.
 def generate_author_invitation(record):
-    api_key = st.secrets.get("GROQ_API_KEY", "")
-    if not api_key:
-        raise ValueError("GROQ_API_KEY is missing from Streamlit Secrets.")
-
+    """Create a reliable personalised draft locally; no AI request or API quota needed."""
     books = record.get("book_titles") or []
-    descriptions = record.get("book_descriptions") or []
     genres = record.get("genres") or []
-    bio = (record.get("author_bio") or "")[:1800]
-    data = record.get("research_data") or {}
-    web_data = data.get("groq_web_search") or {} if isinstance(data, dict) else {}
-    website = web_data.get("official_website") if isinstance(web_data, dict) else None
+    descriptions = record.get("book_descriptions") or []
+    name = str(record.get("name") or "there").strip()
 
-    prompt = f"""Write a warm, professional, individually personalised invitation from Emmanuel to an author for Readers Society, a proposed virtual author spotlight and reader discussion.
+    # Use only details already stored in the author's record.
+    book = next((str(x).strip() for x in books if str(x).strip()), "")
+    genre = next((str(x).strip() for x in genres if str(x).strip()), "")
+    description = next((str(x).strip() for x in descriptions if str(x).strip()), "")
 
-AUTHOR FACTS (use only what is supplied; never invent details):
-Name: {record.get('name') or 'Author'}
-Books: {', '.join(str(x) for x in books[:5]) or 'Not available'}
-Genres: {', '.join(str(x) for x in genres[:5]) or 'Not available'}
-Biography: {bio or 'Not available'}
-Book descriptions: {' | '.join(str(x)[:500] for x in descriptions[:2]) or 'Not available'}
-Official website: {website or 'Not available'}
-
-Requirements:
-- Return exactly two sections: SUBJECT: on one line, then MESSAGE: and the email body.
-- Keep the email around 120-170 words.
-- Mention one specific supplied book, genre, or genuine biographical detail naturally. If no specific detail is available, do not pretend to know their work.
-- Explain that Readers Society is developing virtual author spotlight/discussion sessions where an author can introduce their work and speak with readers.
-- Ask whether they would be interested in learning more; do not imply they have already been selected or booked.
-- Do not invent a date, time, meeting platform, audience size, fee, payment, sales, reviews, or promotional guarantees.
-- Do not claim to have read the book unless the supplied description gives enough detail to refer to it accurately.
-- Tone: thoughtful, concise, human, non-pushy. No emojis, exaggerated praise, or generic flattery.
-- Sign off: Best,\nEmmanuel A. Richard
-"""
-    client = Groq(api_key=api_key)
-    response = client.chat.completions.create(
-        model="openai/gpt-oss-20b",
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.6,
-        max_tokens=700
-    )
-    content = (response.choices[0].message.content or "").strip()
-    if not content:
-        raise ValueError("The AI returned an empty response. Please try again.")
-
-    # Accept common heading variations instead of requiring exact uppercase labels.
-    cleaned = content.replace("```text", "").replace("```markdown", "").replace("```", "").strip()
-    subject_match = re.search(r"(?im)^\s*(?:\*\*)?(?:subject|email subject)\s*:?\s*(?:\*\*)?(.+?)\s*$", cleaned)
-    message_match = re.search(r"(?im)^\s*(?:\*\*)?(?:message|email body|body)\s*:?\s*(?:\*\*)?\s*", cleaned)
-
-    subject = subject_match.group(1).strip().strip("*\"'") if subject_match else ""
-    if message_match:
-        body = cleaned[message_match.end():].strip()
-    elif subject_match:
-        # If the model gives a subject but omits a MESSAGE heading, use the text after the subject line.
-        body = cleaned[subject_match.end():].strip()
+    if book and genre:
+        personal_line = f"I came across your book, {book}, listed in the {genre} category, and wanted to reach out."
+    elif book:
+        personal_line = f"I came across your book, {book}, and wanted to reach out."
+    elif genre:
+        personal_line = f"I noticed your work is associated with {genre}, and wanted to reach out."
     else:
-        # Some models ignore formatting instructions. Keep their email text and create a safe subject.
-        body = cleaned
+        personal_line = "I came across your author profile and wanted to reach out."
 
-    body = re.sub(r"(?im)^\s*(?:subject|email subject)\s*:?\s*.*$", "", body).strip()
-    body = re.sub(r"(?im)^\s*(?:message|email body|body)\s*:?\s*", "", body).strip()
-    if not subject:
-        first_book = str(books[0]).strip() if books else ""
-        subject = f"An invitation to discuss {first_book}" if first_book else "Invitation to a Readers Society author discussion"
-    if not body:
-        raise ValueError("The AI response did not contain an invitation message. Please retry.")
+    # Only refer to a synopsis at a high level; never claim to have read the book.
+    if description and book:
+        personal_line += " I also noticed that a description of the book is available in your author listing."
+
+    subject = f"An invitation to discuss {book}" if book else "Invitation to a Readers Society author discussion"
+    body = f"""Hello {name},
+
+{personal_line}
+
+I am developing Readers Society, a virtual author spotlight and reader discussion initiative. The idea is to create an opportunity for authors to introduce their work, share some of the thinking behind it, and speak directly with readers in a relaxed discussion.
+
+I am currently reaching out to authors whose work may be a good fit for this format. I would be glad to share more about the concept and hear whether participating is something you might be interested in.
+
+Would you be open to learning a little more?
+
+Best,
+Emmanuel A. Richard"""
     return {"subject": subject[:180], "body": body[:6000],
             "generated_at": datetime.now(timezone.utc).isoformat(), "status": "draft"}
 
