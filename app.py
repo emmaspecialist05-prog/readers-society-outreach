@@ -466,4 +466,453 @@ if start_discovery:
                         "profile_url": author["profile_url"],
                         "source_url": author["work_urls"][0] if author["work_urls"] else "https://openlibrary.org",
                         "book_titles": author["books"][:20], "book_descriptions": [],
-                        "genres": subjects, "author_bio": "", "email": None, "public_email": N
+                        "genres": subjects, "author_bio": "", "email": None, "public_email": None,
+                        "email_status": "unknown", "qualification_status": "pending",
+                        "qualification_reason": "Discovered through Open Library; further qualification required.",
+                        "contact_status": "discovered", "campaign_id": campaign_id,
+                        "research_data": {"platform": "Open Library", "author_key": key,
+                                          "work_urls": author["work_urls"][:20], "subjects": subjects}
+                    }
+                    supabase.table("authors").insert(payload).execute()
+                    saved += 1
+            except Exception:
+                skipped += 1
+            if total:
+                progress.progress((i + 1) / total)
+        st.success("Discovery run completed!")
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Pages checked", pages)
+        c2.metric("Books found", books_found)
+        c3.metric("Authors saved", saved)
+        c4.metric("Duplicates", duplicates)
+        if skipped:
+            st.warning(f"{skipped} records could not be saved.")
+        if errors:
+            with st.expander("Discovery errors"):
+                st.write(errors)
+
+# AUTHOR RESEARCH
+st.divider()
+st.header("Author Research")
+st.write("Retrieve available Open Library biographies, book descriptions, and author links.")
+if st.button("Research up to 5 authors"):
+    try:
+        records = (supabase.table("authors").select("*").eq("owner_id", user_id)
+                   .order("created_at", desc=False).execute()).data or []
+        pending = []
+        for record in records:
+            data = record.get("research_data") or {}
+            if not isinstance(data, dict):
+                data = {}
+            is_ol = "openlibrary.org/authors/" in (record.get("profile_url") or "") or data.get("platform") == "Open Library"
+            if is_ol and data.get("research_status") != "completed":
+                pending.append(record)
+        if not pending:
+            st.info("There are no pending Open Library authors to research.")
+        else:
+            batch = pending[:5]
+            progress = st.progress(0)
+            researched = bios = descriptions = 0
+            research_errors = []
+            with st.spinner("Researching author records..."):
+                for i, record in enumerate(batch):
+                    try:
+                        update, has_bio, desc_count = research_open_library_author(record)
+                        (supabase.table("authors").update(update).eq("id", record["id"])
+                         .eq("owner_id", user_id).execute())
+                        researched += 1
+                        bios += int(has_bio)
+                        descriptions += desc_count
+                    except Exception as e:
+                        research_errors.append(f"{record.get('name')}: {e}")
+                    progress.progress((i + 1) / len(batch))
+            st.success(f"Research completed for {researched} authors.")
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Authors researched", researched)
+            c2.metric("Biographies found", bios)
+            c3.metric("Book descriptions found", descriptions)
+            if research_errors:
+                with st.expander("Research errors"):
+                    st.write(research_errors)
+    except Exception as e:
+        st.error(f"Author research failed: {e}")
+
+# PUBLIC EMAIL DISCOVERY UI
+st.divider()
+st.header("Public Professional Email Discovery")
+st.write("Checks author-linked websites and their same-site contact/about pages. It saves only an email visibly published on the page and records the source URL. It does not guess addresses or send messages.")
+if st.button("Find public emails for up to 5 authors"):
+    try:
+        records = (supabase.table("authors").select("*").eq("owner_id", user_id)
+                   .order("created_at", desc=False).execute()).data or []
+        candidates = [
+            r for r in records
+            if not (r.get("public_email") or r.get("email"))
+            and author_website_urls(r)
+        ][:5]
+        if not candidates:
+            st.info("No pending authors with linked external websites were found. Research author links first.")
+        else:
+            progress = st.progress(0)
+            found_count = no_email = errors_count = 0
+            detail_errors = []
+            with st.spinner("Checking permitted public author pages..."):
+                for i, record in enumerate(candidates):
+                    try:
+                        address, source, checked, errs = discover_author_public_email(record)
+                        if address and source:
+                            (supabase.table("authors").update({
+                                "email": address, "public_email": address,
+                                "email_source": source, "email_source_url": source,
+                                "email_status": "unverified",
+                                "contact_status": "researched"
+                            }).eq("id", record["id"]).eq("owner_id", user_id).execute())
+                            found_count += 1
+                        else:
+                            no_email += 1
+                        detail_errors.extend(errs)
+                    except Exception as e:
+                        errors_count += 1
+                        detail_errors.append(f"{record.get('name')}: {e}")
+                    progress.progress((i + 1) / len(candidates))
+                    time.sleep(1)
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Public emails found", found_count)
+            c2.metric("No email found", no_email)
+            c3.metric("Errors", errors_count)
+            st.info("Newly found addresses are marked UNVERIFIED. This feature checks whether an address is publicly displayed; it does not verify deliverability.")
+            if detail_errors:
+                with st.expander("Pages skipped or errors"):
+                    for item in detail_errors[:50]:
+                        st.write(item)
+    except Exception as e:
+        st.error(f"Email discovery failed: {e}")
+
+# GROQ INTERNET RESEARCH UI
+st.divider()
+st.header("Internet-wide Author Research (Groq)")
+st.write("Searches public web results across author websites, blogs, publisher and agency pages, interviews, and publicly indexed social profiles. Emails are saved only when Groq returns an exact address, a source URL, and evidence containing that address. Results remain unverified until checked.")
+if st.button("Search the internet for up to 5 authors"):
+    try:
+        if not st.secrets.get("GROQ_API_KEY", ""):
+            st.error("Add GROQ_API_KEY to Streamlit Secrets first.")
+        else:
+            records = (supabase.table("authors").select("*").eq("owner_id", user_id)
+                       .order("created_at", desc=False).execute()).data or []
+            candidates = []
+            today_utc = datetime.now(timezone.utc).date().isoformat()
+            searches_today = 0
+            for record in records:
+                data = record.get("research_data") or {}
+                if not isinstance(data, dict):
+                    data = {}
+                last_search = data.get("groq_web_search_at")
+                if isinstance(last_search, str) and last_search.startswith(today_utc):
+                    searches_today += 1
+                has_email = bool(record.get("public_email") or record.get("email"))
+                if not has_email and not last_search:
+                    candidates.append(record)
+            remaining_daily_budget = max(0, 90 - searches_today)
+            batch = candidates[:min(5, remaining_daily_budget)]
+            if remaining_daily_budget == 0:
+                st.info("Today's safe Groq search allowance is used. The system will be ready again tomorrow (UTC).")
+            elif not batch:
+                st.info("No authors are waiting for their first internet-wide search. Existing records are not repeatedly searched automatically.")
+            else:
+                progress = st.progress(0)
+                found_count = no_email = error_count = 0
+                errors = []
+                rate_limited = False
+                for i, record in enumerate(batch):
+                    try:
+                        result = groq_web_search_author(record)
+                        data = record.get("research_data") or {}
+                        if not isinstance(data, dict):
+                            data = {}
+                        data["groq_web_search_at"] = datetime.now(timezone.utc).isoformat()
+                        data["groq_web_search"] = {
+                            "official_website": result.get("official_website"),
+                            "social_profiles": result.get("social_profiles", []),
+                            "other_sources": result.get("other_sources", []),
+                            "notes": result.get("notes", ""),
+                            "raw_response": result.get("raw_response", "")
+                        }
+                        update_payload = {"research_data": data,
+                                          "last_researched_at": datetime.now(timezone.utc).isoformat()}
+                        emails = result.get("emails", [])
+                        if emails:
+                            chosen = emails[0]
+                            update_payload.update({
+                                "email": chosen["email"], "public_email": chosen["email"],
+                                "email_source": chosen["source_url"],
+                                "email_source_url": chosen["source_url"],
+                                "email_status": "unverified", "contact_status": "researched",
+                                "research_notes": chosen["evidence"]
+                            })
+                            found_count += 1
+                            data["groq_web_search"]["all_email_candidates"] = emails
+                            update_payload["research_data"] = data
+                        else:
+                            no_email += 1
+                        (supabase.table("authors").update(update_payload).eq("id", record["id"])
+                         .eq("owner_id", user_id).execute())
+                    except Exception as e:
+                        error_count += 1
+                        if getattr(e, "status_code", None) == 429:
+                            rate_limited = True
+                            errors.append("Groq rate limit reached. Search paused; try again after the limit resets.")
+                            break
+                        errors.append(f"{record.get('name')}: {e}")
+                    progress.progress((i + 1) / len(batch))
+                    time.sleep(1.5)
+                st.success("Internet research batch completed.")
+                if rate_limited:
+                    st.warning("Groq's free rate limit was reached. The remaining authors were left untouched; retry later.")
+                c1, c2, c3 = st.columns(3)
+                c1.metric("Authors with email leads", found_count)
+                c2.metric("No public email found", no_email)
+                c3.metric("Search errors", error_count)
+                st.warning("Groq search results are leads, not proof of deliverability. Review the source pages before contacting anyone. The free plan has daily request limits; the app does not upgrade or pay automatically.")
+                if errors:
+                    with st.expander("Search errors"):
+                        st.write(errors)
+    except Exception as e:
+        st.error(f"Internet-wide research failed: {e}")
+
+# AUTHOR QUALIFICATION ENGINE
+# This is an evidence-completeness score, not a judgement of literary quality.
+# Missing information stays pending; only explicit evidence should disqualify an author.
+def qualify_author_record(record):
+    data = record.get("research_data") or {}
+    if not isinstance(data, dict):
+        data = {}
+
+    books = record.get("book_titles") or []
+    descriptions = record.get("book_descriptions") or []
+    genres = record.get("genres") or []
+    bio = (record.get("author_bio") or "").strip()
+    profile_url = (record.get("profile_url") or "").strip()
+    source_url = (record.get("source_url") or "").strip()
+    email = (record.get("public_email") or record.get("email") or "").strip()
+    author_links = data.get("author_links") or []
+    web_research = data.get("groq_web_search") or {}
+    social_profiles = web_research.get("social_profiles") or [] if isinstance(web_research, dict) else []
+    official_website = web_research.get("official_website") if isinstance(web_research, dict) else None
+
+    score = 0
+    reasons = []
+    missing = []
+
+    if books:
+        score += 25
+        reasons.append("At least one book title is recorded (+25).")
+    else:
+        missing.append("published book title")
+
+    if descriptions:
+        score += 10
+        reasons.append("Book description or synopsis is available (+10).")
+
+    if bio:
+        score += 15
+        reasons.append("Author biography is available (+15).")
+    else:
+        missing.append("author biography")
+
+    if genres:
+        score += 15
+        reasons.append("Genre or subject information is available (+15).")
+    else:
+        missing.append("genre or subject")
+
+    if profile_url:
+        score += 10
+        reasons.append("Author profile URL is recorded (+10).")
+    else:
+        missing.append("author profile")
+
+    if source_url:
+        score += 10
+        reasons.append("Discovery source is recorded (+10).")
+
+    if author_links or social_profiles or official_website:
+        score += 10
+        reasons.append("An author website or public profile link is available (+10).")
+
+    if email:
+        score += 5
+        reasons.append("A public contact email lead is recorded (+5; not deliverability-verified).")
+
+    # Do not treat missing data as proof that an author is unsuitable.
+    required_evidence_present = bool(books and genres and (profile_url or source_url))
+    if required_evidence_present and score >= 50:
+        status = "qualified"
+        conclusion = "Meets the current evidence-based minimum for a Readers Society author invitation. Human review is still required."
+    else:
+        status = "pending"
+        conclusion = "Not enough public information to qualify confidently. Gather the missing details before deciding."
+
+    reason = " ".join(reasons)
+    if missing:
+        reason += " Missing: " + ", ".join(missing) + "."
+    reason += " " + conclusion
+    return {
+        "qualification_status": status,
+        "qualification_score": score,
+        "qualification_reason": reason[:2000],
+        "research_notes": (record.get("research_notes") or "")[:2000]
+    }
+
+st.divider()
+st.header("Author Qualification")
+st.write("Scores the evidence available for each author. Missing information remains pending; the system does not label an author unsuitable merely because details are missing.")
+recheck_all = st.checkbox("Re-evaluate authors already marked qualified", value=False)
+if st.button("Qualify up to 25 authors"):
+    try:
+        records = (supabase.table("authors").select("*").eq("owner_id", user_id)
+                   .order("created_at", desc=False).execute()).data or []
+        if recheck_all:
+            candidates = [r for r in records if r.get("qualification_status") != "disqualified"]
+        else:
+            candidates = [r for r in records if r.get("qualification_status") in (None, "", "pending")]
+        batch = candidates[:25]
+        if not batch:
+            st.info("There are no authors waiting for qualification.")
+        else:
+            progress = st.progress(0)
+            qualified_count = pending_count = failed_count = 0
+            failures = []
+            for i, record in enumerate(batch):
+                try:
+                    result = qualify_author_record(record)
+                    (supabase.table("authors").update(result).eq("id", record["id"])
+                     .eq("owner_id", user_id).execute())
+                    if result["qualification_status"] == "qualified":
+                        qualified_count += 1
+                    else:
+                        pending_count += 1
+                except Exception as e:
+                    failed_count += 1
+                    failures.append(f"{record.get('name')}: {e}")
+                progress.progress((i + 1) / len(batch))
+            st.success("Qualification run finished.")
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Qualified", qualified_count)
+            c2.metric("Still pending", pending_count)
+            c3.metric("Errors", failed_count)
+            if failures:
+                with st.expander("Qualification errors"):
+                    st.write(failures)
+    except Exception as e:
+        st.error(f"Qualification failed: {e}")
+
+# MANUAL AUTHOR MANAGEMENT
+st.divider()
+st.header("Author Management")
+st.subheader("Add an author manually")
+with st.form("author_form"):
+    author_name = st.text_input("Author name")
+    profile_url = st.text_input("Author profile URL")
+    source_url = st.text_input("Discovery source URL")
+    book_titles = st.text_area("Book titles (one per line)")
+    book_descriptions = st.text_area("Book descriptions (one per line)")
+    author_genres = st.text_input("Genres")
+    author_bio = st.text_area("Author biography")
+    public_email = st.text_input("Public professional email")
+    email_source_url = st.text_input("Public email source URL")
+    email_status = st.selectbox("Email verification status", ["unverified", "verified", "invalid", "unknown"])
+    qualification_status = st.selectbox("Qualification status", ["pending", "qualified", "disqualified"])
+    qualification_reason = st.text_area("Qualification reason")
+    contact_status = st.selectbox("Contact status", ["discovered", "researched", "ready", "sent", "replied", "skipped"])
+    selected_campaign = st.selectbox("Campaign", ["None"] + list(campaign_options.keys()), key="manual_campaign")
+    save_author = st.form_submit_button("Save author")
+
+if save_author:
+    name = author_name.strip()
+    profile = profile_url.strip()
+    source = source_url.strip()
+    email_value = public_email.strip().lower()
+    email_source = email_source_url.strip()
+    parsed = urlparse(profile) if profile else None
+    if not name:
+        st.error("Author name is required.")
+    elif profile and (parsed.scheme not in ("http", "https") or not parsed.netloc):
+        st.error("Enter a valid author profile URL.")
+    else:
+        try:
+            duplicate = None
+            if profile:
+                result = (supabase.table("authors").select("id").eq("profile_url", profile)
+                          .eq("owner_id", user_id).limit(1).execute())
+                duplicate = result.data[0] if result.data else None
+            if duplicate:
+                st.warning("This author profile already exists.")
+            else:
+                payload = {
+                    "owner_id": user_id, "name": name, "profile_url": profile or None,
+                    "source_url": source or None,
+                    "book_titles": [x.strip() for x in book_titles.splitlines() if x.strip()],
+                    "book_descriptions": [x.strip() for x in book_descriptions.splitlines() if x.strip()],
+                    "genres": [x.strip() for x in author_genres.split(",") if x.strip()],
+                    "author_bio": author_bio.strip(), "email": email_value or None,
+                    "public_email": email_value or None, "email_source": email_source or None,
+                    "email_source_url": email_source or None, "email_status": email_status,
+                    "qualification_status": qualification_status,
+                    "qualification_reason": qualification_reason.strip(),
+                    "contact_status": contact_status, "campaign_id": campaign_options.get(selected_campaign)
+                }
+                supabase.table("authors").insert(payload).execute()
+                st.success("Author saved successfully!")
+                st.rerun()
+        except Exception as e:
+            st.error(f"Could not save author: {e}")
+
+# AUTHOR DATABASE
+st.divider()
+st.subheader("Your author database")
+search_term = st.text_input("Search authors")
+filter_status = st.selectbox("Filter by qualification", ["All", "pending", "qualified", "disqualified"])
+try:
+    authors = (supabase.table("authors").select("*").eq("owner_id", user_id)
+               .order("created_at", desc=True).execute()).data or []
+    if search_term.strip():
+        term = search_term.strip().lower()
+        authors = [a for a in authors if term in (a.get("name") or "").lower()
+                   or term in (a.get("email") or "").lower()]
+    if filter_status != "All":
+        authors = [a for a in authors if a.get("qualification_status") == filter_status]
+    st.write(f"**{len(authors)} author records found**")
+    for author in authors:
+        with st.expander(author.get("name") or "Unnamed author"):
+            st.write("Profile:", author.get("profile_url"))
+            st.write("Email:", author.get("public_email") or author.get("email"))
+            st.write("Email status:", author.get("email_status"))
+            st.write("Email source:", author.get("email_source_url") or author.get("email_source"))
+            st.write("Qualification:", author.get("qualification_status"))
+            st.write("Contact status:", author.get("contact_status"))
+            st.write("Biography:", author.get("author_bio"))
+            st.write("Books:", author.get("book_titles"))
+            st.write("Book descriptions:", author.get("book_descriptions"))
+            data = author.get("research_data") or {}
+            if isinstance(data, dict):
+                st.write("Author links:", data.get("author_links") or [])
+            st.write("Genres:", author.get("genres"))
+            st.write("Source:", author.get("source_url"))
+except Exception as e:
+    st.error(f"Could not load authors: {e}")
+
+# STATISTICS
+st.divider()
+st.subheader("Statistics")
+try:
+    all_authors = (supabase.table("authors").select("id, qualification_status, contact_status")
+                   .eq("owner_id", user_id).execute()).data or []
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Authors discovered", len(all_authors))
+    c2.metric("Qualified", sum(1 for a in all_authors if a.get("qualification_status") == "qualified"))
+    c3.metric("Emails sent", sum(1 for a in all_authors if a.get("contact_status") == "sent"))
+except Exception as e:
+    st.error(f"Statistics error: {e}")
+
+st.divider()
+st.caption("Open Library discovery plus Groq browser search are active. Groq searches public web results; email leads are stored with source URLs and remain unverified. Automated outreach is not connected.")
