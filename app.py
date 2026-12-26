@@ -1,4 +1,6 @@
+
 import re
+import json
 import time
 import streamlit as st
 import requests
@@ -7,6 +9,7 @@ from urllib.parse import urlparse, urljoin
 from urllib.robotparser import RobotFileParser
 from bs4 import BeautifulSoup
 from supabase import create_client
+from groq import Groq
 
 st.set_page_config(page_title="Readers Society Outreach", page_icon="📚", layout="wide")
 st.title("📚 Readers Society")
@@ -356,6 +359,77 @@ def discover_author_public_email(record):
             errors.append(f"{website}: {e}")
     return None, None, checked, errors
 
+# GROQ WEB SEARCH
+def groq_web_search_author(record):
+    api_key = st.secrets.get("GROQ_API_KEY", "")
+    if not api_key:
+        raise ValueError("GROQ_API_KEY is missing from Streamlit Secrets.")
+
+    data = record.get("research_data") or {}
+    if not isinstance(data, dict):
+        data = {}
+    books = record.get("book_titles") or []
+    genres = record.get("genres") or []
+    profile = record.get("profile_url") or ""
+    source = record.get("source_url") or ""
+
+    prompt = f"""Research this author using public web search. Search broadly across the open web:
+- official author website and blog, contact/about pages
+- publicly indexed Facebook, Instagram, LinkedIn, X and other social profile pages
+- publisher, literary agency, author directory, interview, event and book pages
+- search for the author's name with each book title and terms such as contact, email, agent, publisher.
+
+Author: {record.get('name') or ''}
+Known books: {', '.join(str(x) for x in books[:8])}
+Genres: {', '.join(str(x) for x in genres[:8])}
+Known profile: {profile}
+Discovery source: {source}
+
+Rules:
+1. Only report an email if a public web page or search result explicitly displays that exact email as a professional contact.
+2. Never guess or construct an email address.
+3. Do not report private/personal contact details, and do not bypass logins, CAPTCHAs, paywalls or access controls.
+4. Prefer the author's own website, agent, publisher or professional representative.
+5. Include the exact source page URL and a short evidence quote containing the email.
+6. If no email is explicitly visible, return email as null. Do not invent facts.
+7. Return ONLY valid JSON, with this shape:
+{{"author_confirmed": true, "official_website": null, "social_profiles": [], "emails": [{{"email":"name@example.com","source_url":"https://...","evidence":"...","contact_type":"author|agent|publisher|other"}}], "other_sources": [], "notes":"..."}}
+Use an empty emails array if none is found. Do not use markdown fences."""
+
+    client = Groq(api_key=api_key)
+    response = client.chat.completions.create(
+        model="openai/gpt-oss-20b",
+        messages=[{"role": "user", "content": prompt}],
+        temperature=1,
+        max_completion_tokens=2200,
+        reasoning_effort="low",
+        tool_choice="required",
+        tools=[{"type": "browser_search"}],
+        stream=False
+    )
+    content = response.choices[0].message.content or ""
+    match = re.search(r"\{.*\}", content, re.S)
+    if not match:
+        raise ValueError("Groq search returned no readable JSON result.")
+    result = json.loads(match.group(0))
+    valid_emails = []
+    for item in result.get("emails", []):
+        if not isinstance(item, dict):
+            continue
+        address = str(item.get("email") or "").strip().lower()
+        source_url = normalize_http_url(item.get("source_url"))
+        evidence = str(item.get("evidence") or "").strip()
+        if (EMAIL_RE.fullmatch(address) and address not in SKIP_EMAILS
+                and source_url and address in evidence.lower()):
+            valid_emails.append({
+                "email": address, "source_url": source_url,
+                "evidence": evidence[:500],
+                "contact_type": str(item.get("contact_type") or "other")[:40]
+            })
+    result["emails"] = valid_emails
+    result["raw_response"] = content[:12000]
+    return result
+
 # AUTOMATIC PLATFORM DISCOVERY
 st.divider()
 st.header("Automatic Platform Discovery")
@@ -513,6 +587,97 @@ if st.button("Find public emails for up to 5 authors"):
     except Exception as e:
         st.error(f"Email discovery failed: {e}")
 
+# GROQ INTERNET RESEARCH UI
+st.divider()
+st.header("Internet-wide Author Research (Groq)")
+st.write("Searches public web results across author websites, blogs, publisher and agency pages, interviews, and publicly indexed social profiles. Emails are saved only when Groq returns an exact address, a source URL, and evidence containing that address. Results remain unverified until checked.")
+if st.button("Search the internet for up to 5 authors"):
+    try:
+        if not st.secrets.get("GROQ_API_KEY", ""):
+            st.error("Add GROQ_API_KEY to Streamlit Secrets first.")
+        else:
+            records = (supabase.table("authors").select("*").eq("owner_id", user_id)
+                       .order("created_at", desc=False).execute()).data or []
+            candidates = []
+            today_utc = datetime.now(timezone.utc).date().isoformat()
+            searches_today = 0
+            for record in records:
+                data = record.get("research_data") or {}
+                if not isinstance(data, dict):
+                    data = {}
+                last_search = data.get("groq_web_search_at")
+                if isinstance(last_search, str) and last_search.startswith(today_utc):
+                    searches_today += 1
+                has_email = bool(record.get("public_email") or record.get("email"))
+                if not has_email and not last_search:
+                    candidates.append(record)
+            remaining_daily_budget = max(0, 90 - searches_today)
+            batch = candidates[:min(5, remaining_daily_budget)]
+            if remaining_daily_budget == 0:
+                st.info("Today's safe Groq search allowance is used. The system will be ready again tomorrow (UTC).")
+            elif not batch:
+                st.info("No authors are waiting for their first internet-wide search. Existing records are not repeatedly searched automatically.")
+            else:
+                progress = st.progress(0)
+                found_count = no_email = error_count = 0
+                errors = []
+                rate_limited = False
+                for i, record in enumerate(batch):
+                    try:
+                        result = groq_web_search_author(record)
+                        data = record.get("research_data") or {}
+                        if not isinstance(data, dict):
+                            data = {}
+                        data["groq_web_search_at"] = datetime.now(timezone.utc).isoformat()
+                        data["groq_web_search"] = {
+                            "official_website": result.get("official_website"),
+                            "social_profiles": result.get("social_profiles", []),
+                            "other_sources": result.get("other_sources", []),
+                            "notes": result.get("notes", ""),
+                            "raw_response": result.get("raw_response", "")
+                        }
+                        update_payload = {"research_data": data,
+                                          "last_researched_at": datetime.now(timezone.utc).isoformat()}
+                        emails = result.get("emails", [])
+                        if emails:
+                            chosen = emails[0]
+                            update_payload.update({
+                                "email": chosen["email"], "public_email": chosen["email"],
+                                "email_source": chosen["source_url"],
+                                "email_source_url": chosen["source_url"],
+                                "email_status": "unverified", "contact_status": "researched",
+                                "research_notes": chosen["evidence"]
+                            })
+                            found_count += 1
+                            data["groq_web_search"]["all_email_candidates"] = emails
+                            update_payload["research_data"] = data
+                        else:
+                            no_email += 1
+                        (supabase.table("authors").update(update_payload).eq("id", record["id"])
+                         .eq("owner_id", user_id).execute())
+                    except Exception as e:
+                        error_count += 1
+                        if getattr(e, "status_code", None) == 429:
+                            rate_limited = True
+                            errors.append("Groq rate limit reached. Search paused; try again after the limit resets.")
+                            break
+                        errors.append(f"{record.get('name')}: {e}")
+                    progress.progress((i + 1) / len(batch))
+                    time.sleep(1.5)
+                st.success("Internet research batch completed.")
+                if rate_limited:
+                    st.warning("Groq's free rate limit was reached. The remaining authors were left untouched; retry later.")
+                c1, c2, c3 = st.columns(3)
+                c1.metric("Authors with email leads", found_count)
+                c2.metric("No public email found", no_email)
+                c3.metric("Search errors", error_count)
+                st.warning("Groq search results are leads, not proof of deliverability. Review the source pages before contacting anyone. The free plan has daily request limits; the app does not upgrade or pay automatically.")
+                if errors:
+                    with st.expander("Search errors"):
+                        st.write(errors)
+    except Exception as e:
+        st.error(f"Internet-wide research failed: {e}")
+
 # MANUAL AUTHOR MANAGEMENT
 st.divider()
 st.header("Author Management")
@@ -622,4 +787,4 @@ except Exception as e:
     st.error(f"Statistics error: {e}")
 
 st.divider()
-st.caption("Open Library discovery and author research are active. Public email discovery checks linked websites and contact pages where crawling is permitted. Addresses are marked unverified. Email verification and automated outreach are not connected.")
+st.caption("Open Library discovery plus Groq browser search are active. Groq searches public web results; email leads are stored with source URLs and remain unverified. Automated outreach is not connected.")
