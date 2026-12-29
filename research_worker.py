@@ -1,40 +1,27 @@
+
 import os
 import json
 import time
 import requests
 
-# --------------------------------------------------
-# CONFIGURATION
-# --------------------------------------------------
-
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
 SUPABASE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
 GROQ_API_KEY = os.environ["GROQ_API_KEY"]
 
-MODEL = os.getenv("GROQ_MODEL", "groq/compound")
+MODEL = "openai/gpt-oss-20b"
 BATCH_SIZE = int(os.getenv("BATCH_SIZE", "5"))
 PAUSE_SECONDS = int(os.getenv("PAUSE_SECONDS", "8"))
 
-# New Supabase secret keys are NOT JWTs.
-# Send the key through apikey only.
 HEADERS = {
     "apikey": SUPABASE_KEY,
     "Content-Type": "application/json",
     "Accept": "application/json",
 }
 
-
-# --------------------------------------------------
-# SUPABASE CONNECTION
-# --------------------------------------------------
-
 def supabase_request(method, table, params=None, data=None):
-
-    url = f"{SUPABASE_URL}/rest/v1/{table}"
-
     response = requests.request(
-        method=method,
-        url=url,
+        method,
+        f"{SUPABASE_URL}/rest/v1/{table}",
         headers=HEADERS,
         params=params,
         json=data,
@@ -42,29 +29,39 @@ def supabase_request(method, table, params=None, data=None):
     )
 
     if not response.ok:
-        print("SUPABASE ERROR")
-        print("HTTP STATUS:", response.status_code)
-        print("RESPONSE:", response.text[:3000])
-        response.raise_for_status()
+        raise RuntimeError(
+            f"SUPABASE {response.status_code}: {response.text[:2000]}"
+        )
 
-    if response.text:
-        return response.json()
+    return response.json() if response.text else []
 
-    return []
-
-
-# --------------------------------------------------
-# AUTHOR AND BOOK RESEARCH
-# --------------------------------------------------
 
 def research_author(author, book):
-
     prompt = f"""
-Research this author and book using publicly accessible
-web information.
+Research this author and book using publicly accessible websites.
 
 AUTHOR: {author}
 BOOK: {book}
+
+Find and report:
+
+- Book description
+- Main themes
+- Writing style
+- Book length
+- Publisher
+- Publication date
+- Series or standalone status
+- Genre and subgenre
+- Main hook or promise
+- Character names
+- A distinctive short description of the book
+- Author biography
+- Public professional contact email
+- Exact URL displaying that email
+- Book cover visual description
+- Sources used
+- Confidence notes
 
 Return ONLY valid JSON with these fields:
 
@@ -89,16 +86,13 @@ Return ONLY valid JSON with these fields:
   "confidence_notes": ""
 }}
 
-IMPORTANT RULES:
-
-1. Use reliable public sources.
-2. Never invent facts.
-3. Only include publicly displayed professional email addresses.
-4. Include the exact URL where the email is displayed.
-5. Never guess or construct email addresses.
-6. If no email is found, leave both email fields empty.
-7. If information cannot be verified, say so.
-8. Return valid JSON only.
+Rules:
+Never invent facts.
+Only report publicly displayed professional emails.
+Never guess email addresses.
+An email must have its exact public source URL.
+If no email is found, leave both email fields empty.
+Clearly identify information you could not verify.
 """
 
     response = requests.post(
@@ -113,18 +107,18 @@ IMPORTANT RULES:
                 {
                     "role": "system",
                     "content": (
-                        "You are a careful author and book research "
-                        "assistant. Never invent information."
+                        "You are a thorough author and book researcher. "
+                        "Use web research. Never invent information."
                     ),
                 },
-                {
-                    "role": "user",
-                    "content": prompt,
-                },
+                {"role": "user", "content": prompt},
             ],
+            "tools": [{"type": "browser_search"}],
+            "tool_choice": "required",
             "temperature": 0.2,
+            "max_completion_tokens": 4096,
         },
-        timeout=180,
+        timeout=300,
     )
 
     if response.status_code == 429:
@@ -132,58 +126,47 @@ IMPORTANT RULES:
 
     if not response.ok:
         raise RuntimeError(
-            f"GROQ ERROR {response.status_code}: "
-            f"{response.text[:1500]}"
+            f"GROQ {response.status_code}: {response.text[:2000]}"
         )
 
-    result_text = response.json()["choices"][0]["message"]["content"]
+    content = response.json()["choices"][0]["message"]["content"]
 
-    start = result_text.find("{")
-    end = result_text.rfind("}")
+    if not content:
+        raise ValueError("Groq returned an empty research response.")
+
+    start = content.find("{")
+    end = content.rfind("}")
 
     if start == -1 or end == -1:
-        raise ValueError("Research response did not contain JSON.")
+        raise ValueError("Groq response did not contain valid JSON.")
 
-    result = json.loads(result_text[start:end + 1])
+    result = json.loads(content[start:end + 1])
 
     email = str(
         result.get("public_professional_email") or ""
     ).strip()
 
-    email_source = str(
+    source = str(
         result.get("email_source_url") or ""
     ).strip()
 
-    # Never save an email without its source.
-    if not email or not email_source:
+    if not email or not source:
         result["public_professional_email"] = ""
         result["email_source_url"] = ""
 
     return result
 
 
-# --------------------------------------------------
-# UPDATE QUEUE ITEMS
-# --------------------------------------------------
-
 def update_item(item_id, values):
-
-    return supabase_request(
+    supabase_request(
         "PATCH",
         "research_job_items",
-        params={
-            "id": f"eq.{item_id}"
-        },
+        params={"id": f"eq.{item_id}"},
         data=values,
     )
 
 
-# --------------------------------------------------
-# UPDATE JOB PROGRESS
-# --------------------------------------------------
-
 def update_job_counts(job_id):
-
     items = supabase_request(
         "GET",
         "research_job_items",
@@ -198,24 +181,19 @@ def update_job_counts(job_id):
     processed = sum(
         1 for item in items
         if item["status"] in [
-            "researched",
-            "error",
-            "sent",
-            "drafted",
+            "researched", "error", "sent", "drafted"
         ]
     )
 
     emails_found = sum(
-        1 for item in items
-        if item.get("email")
+        1 for item in items if item.get("email")
     )
 
     errors = sum(
-        1 for item in items
-        if item["status"] == "error"
+        1 for item in items if item["status"] == "error"
     )
 
-    job_status = (
+    status = (
         "completed"
         if total > 0 and processed >= total
         else "processing"
@@ -224,24 +202,17 @@ def update_job_counts(job_id):
     supabase_request(
         "PATCH",
         "research_jobs",
-        params={
-            "id": f"eq.{job_id}"
-        },
+        params={"id": f"eq.{job_id}"},
         data={
             "processed_items": processed,
             "emails_found": emails_found,
             "errors": errors,
-            "status": job_status,
+            "status": status,
         },
     )
 
 
-# --------------------------------------------------
-# MAIN WORKER
-# --------------------------------------------------
-
 def main():
-
     print("Readers Society research worker started.")
 
     items = supabase_request(
@@ -262,78 +233,53 @@ def main():
     print(f"Found {len(items)} queued items.")
 
     for item in items:
-
         item_id = item["id"]
         job_id = item["job_id"]
-
         author = item["author_name"]
         book = item["book_title"]
 
         try:
-
             print(f"Researching: {author} - {book}")
 
-            update_item(
-                item_id,
-                {
-                    "status": "processing",
-                    "error_message": None,
-                },
-            )
+            update_item(item_id, {
+                "status": "processing",
+                "error_message": None,
+            })
 
             research = research_author(author, book)
 
-            update_item(
-                item_id,
-                {
-                    "status": "researched",
-                    "research_data": research,
-                    "email": research.get(
-                        "public_professional_email", ""
-                    ),
-                    "email_source_url": research.get(
-                        "email_source_url", ""
-                    ),
-                    "error_message": None,
-                },
-            )
+            update_item(item_id, {
+                "status": "researched",
+                "research_data": research,
+                "email": research.get(
+                    "public_professional_email", ""
+                ),
+                "email_source_url": research.get(
+                    "email_source_url", ""
+                ),
+                "error_message": None,
+            })
 
-            print(f"Completed: {author}")
+            print(f"Research completed: {author}")
 
         except Exception as error:
-
             message = str(error)
-
-            print(f"ERROR: {message}")
+            print(f"RESEARCH ERROR: {message}")
 
             if "RATE_LIMIT" in message:
-
-                update_item(
-                    item_id,
-                    {
-                        "status": "queued",
-                        "error_message": (
-                            "Provider rate limit reached. "
-                            "Retry required."
-                        ),
-                    },
-                )
-
+                update_item(item_id, {
+                    "status": "queued",
+                    "error_message": "Rate limit reached. Retry later.",
+                })
                 update_job_counts(job_id)
-
-                print("Rate limit reached. Worker stopped.")
                 break
 
-            update_item(
-                item_id,
-                {
-                    "status": "error",
-                    "error_message": message[:1000],
-                },
-            )
+            update_item(item_id, {
+                "status": "error",
+                "error_message": message[:1000],
+            })
 
         update_job_counts(job_id)
-
         time.sleep(PAUSE_SECONDS)
 
     print("Research worker finished.")
