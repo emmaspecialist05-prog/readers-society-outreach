@@ -1,3 +1,4 @@
+
 name: Readers Society Research Worker
 
 on:
@@ -14,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Get repository
+      - name: Checkout repository
         uses: actions/checkout@v5
 
       - name: Set up Python
@@ -30,7 +31,7 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          GROQ_MODEL: groq/compound
           BATCH_SIZE: "5"
           PAUSE_SECONDS: "8"
         run: python research_worker.py
+        
