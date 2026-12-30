@@ -309,7 +309,7 @@ def build_email(author, title, detail_sentence):
     body = f"""Hello {author},
 
 I hope you're doing well.
-I'm reaching out from [Reading Community Name] to invite you to have your book, {title}, considered for our upcoming literary gathering.
+I'm reaching out from Prime Pantheon to invite you to have your book, {title}, considered for our upcoming literary gathering.
 
 The initiative is designed to bring authors and readers together through book discovery, thoughtful discussions, and opportunities to explore the stories and ideas behind published works.
 
@@ -327,7 +327,7 @@ Would you be interested in receiving further details and having your book consid
 Kind regards,
 
 Emmanuel A. Richard
-[Reading Community Name]"""
+Prime Pantheon"""
 
     return subject, body
 
