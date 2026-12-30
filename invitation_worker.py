@@ -97,38 +97,70 @@ def extract_json_object(content):
 
 
 def groq_json(system_prompt, user_content, schema_name, schema, max_tokens=1200):
-    """Request schema-constrained JSON from GPT-OSS 20B."""
+    """
+    Request structured JSON from Groq.
+
+    GPT-OSS supports strict JSON Schema, but Groq can still return a
+    json_validate_failed 400 for an individual generation. In that case,
+    retry the same task using JSON Object Mode, then validate the fields
+    locally in the calling functions.
+    """
     url = "https://api.groq.com/openai/v1/chat/completions"
     headers = {
         "Authorization": f"Bearer {GROQ_API_KEY}",
         "Content-Type": "application/json",
     }
 
-    payload = {
-        "model": GROQ_MODEL,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {
-                "role": "user",
-                "content": (
-                    user_content
-                    + "\n\nReturn only the JSON object required by the response schema."
-                ),
-            },
-        ],
-        "temperature": 0.1,
-        "max_tokens": max_tokens,
-        "response_format": {
-            "type": "json_schema",
-            "json_schema": {
-                "name": schema_name,
-                "strict": True,
-                "schema": schema,
-            },
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {
+            "role": "user",
+            "content": (
+                user_content
+                + "\n\nReturn exactly one valid JSON object. Do not use "
+                  "Markdown fences or add text before or after the JSON."
+            ),
         },
-    }
+    ]
 
-    response = requests.post(url, headers=headers, json=payload, timeout=180)
+    def send(response_format):
+        payload = {
+            "model": GROQ_MODEL,
+            "messages": messages,
+            "temperature": 0.1,
+            "max_tokens": max_tokens,
+            "response_format": response_format,
+        }
+        return requests.post(
+            url, headers=headers, json=payload, timeout=180
+        )
+
+    # First attempt: strict schema-constrained output.
+    response = send({
+        "type": "json_schema",
+        "json_schema": {
+            "name": schema_name,
+            "strict": True,
+            "schema": schema,
+        },
+    })
+
+    if response.status_code == 429:
+        raise RuntimeError(
+            f"GROQ_RATE_LIMIT:{response.headers.get('retry-after', '')}"
+        )
+
+    # Groq sometimes rejects a generated constrained response even when the
+    # request/schema is accepted. Fall back to JSON Object Mode for this call.
+    if (
+        response.status_code == 400
+        and "json_validate_failed" in response.text
+    ):
+        print(
+            f"Groq strict JSON generation failed for {schema_name}; "
+            "retrying once with JSON Object Mode."
+        )
+        response = send({"type": "json_object"})
 
     if response.status_code == 429:
         raise RuntimeError(
@@ -138,7 +170,8 @@ def groq_json(system_prompt, user_content, schema_name, schema, max_tokens=1200)
     if not response.ok:
         detail = response.text[:1200]
         raise RuntimeError(
-            f"Groq API error {response.status_code} using model {GROQ_MODEL}: {detail}"
+            f"Groq API error {response.status_code} using model "
+            f"{GROQ_MODEL}: {detail}"
         )
 
     try:
@@ -146,7 +179,73 @@ def groq_json(system_prompt, user_content, schema_name, schema, max_tokens=1200)
     except (KeyError, IndexError, TypeError) as exc:
         raise ValueError("Groq response did not contain a message.") from exc
 
-    result = extract_json_object(content)
+    try:
+        result = extract_json_object(content)
+    except ValueError:
+        # One clean retry in JSON Object Mode if the model returned malformed
+        # content despite a successful HTTP response.
+        print(
+            f"Groq returned malformed JSON for {schema_name}; "
+            "retrying once with JSON Object Mode."
+        )
+        retry_messages = messages + [
+            {"role": "assistant", "content": str(content)[:3000]},
+            {
+                "role": "user",
+                "content": (
+                    "Your previous response was not valid JSON. Return only "
+                    "one syntactically valid JSON object with these exact "
+                    "keys and types:\n"
+                    + json.dumps(
+                        {
+                            key: (
+                                "string" if value.get("type") == "string"
+                                else 0 if value.get("type") == "integer"
+                                else False if value.get("type") == "boolean"
+                                else []
+                            )
+                            for key, value in schema.get(
+                                "properties", {}
+                            ).items()
+                        },
+                        ensure_ascii=False,
+                    )
+                ),
+            },
+        ]
+        retry_payload = {
+            "model": GROQ_MODEL,
+            "messages": retry_messages,
+            "temperature": 0,
+            "max_tokens": max_tokens,
+            "response_format": {"type": "json_object"},
+        }
+        retry_response = requests.post(
+            url, headers=headers, json=retry_payload, timeout=180
+        )
+        if retry_response.status_code == 429:
+            raise RuntimeError(
+                f"GROQ_RATE_LIMIT:{retry_response.headers.get('retry-after', '')}"
+            )
+        if not retry_response.ok:
+            raise RuntimeError(
+                f"Groq JSON retry failed ({retry_response.status_code}): "
+                f"{retry_response.text[:1000]}"
+            )
+        try:
+            retry_content = (
+                retry_response.json()["choices"][0]["message"].get("content")
+                or ""
+            )
+        except (KeyError, IndexError, TypeError) as exc:
+            raise ValueError(
+                "Groq JSON retry did not return a message."
+            ) from exc
+        result = extract_json_object(retry_content)
+
+    if not isinstance(result, dict):
+        raise ValueError("Groq response was not a JSON object.")
+
     return result
 
 
@@ -470,4 +569,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
