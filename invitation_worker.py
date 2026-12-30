@@ -39,29 +39,75 @@ Be conservative. Pass only if every factual and policy rule is satisfied and the
 """
 
 
+def extract_json_object(content):
+    """Parse a JSON object even if the model adds Markdown fences or brief prose."""
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Groq returned an empty response.")
+
+    text = content.strip()
+    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*```$", "", text)
+
+    decoder = json.JSONDecoder()
+    # Try each opening brace so harmless text before/after the JSON is tolerated.
+    for position, character in enumerate(text):
+        if character != "{":
+            continue
+        try:
+            value, _ = decoder.raw_decode(text[position:])
+            if isinstance(value, dict):
+                return value
+        except json.JSONDecodeError:
+            continue
+
+    raise ValueError("Groq response did not contain a valid JSON object.")
+
+
 def groq_json(system_prompt, user_content, max_tokens=1200):
-    response = requests.post(
-        "https://api.groq.com/openai/v1/chat/completions",
-        headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
-        json={"model": GROQ_MODEL, "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_content},
-        ], "temperature": 0.15, "max_tokens": max_tokens},
-        timeout=180,
-    )
-    if response.status_code == 429:
-        raise RuntimeError(f"GROQ_RATE_LIMIT:{response.headers.get('retry-after', '')}")
-    if not response.ok:
-        detail = response.text[:1200]
-        raise RuntimeError(f"Groq API error {response.status_code} using model {GROQ_MODEL}: {detail}")
-    content = response.json()["choices"][0]["message"].get("content") or ""
-    match = re.search(r"\{.*\}", content, re.S)
-    if not match:
-        raise ValueError("Groq did not return valid JSON.")
-    result = json.loads(match.group(0))
-    if not isinstance(result, dict):
-        raise ValueError("Groq response was not a JSON object.")
-    return result
+    url = "https://api.groq.com/openai/v1/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    # JSON mode asks the model to return an object; the parser also tolerates
+    # code fences or short surrounding text if the provider still adds them.
+    for attempt in range(2):
+        retry_instruction = ""
+        if attempt:
+            retry_instruction = (
+                "\nIMPORTANT: Your previous response was not valid JSON. "
+                "Return one complete JSON object only. No Markdown fences, "
+                "commentary, or text before or after the object."
+            )
+        payload = {
+            "model": GROQ_MODEL,
+            "messages": [
+                {"role": "system", "content": system_prompt + retry_instruction},
+                {"role": "user", "content": user_content},
+            ],
+            "temperature": 0.1 if attempt else 0.15,
+            "max_tokens": max_tokens,
+            "response_format": {"type": "json_object"},
+        }
+        response = requests.post(url, headers=headers, json=payload, timeout=180)
+        if response.status_code == 429:
+            raise RuntimeError(f"GROQ_RATE_LIMIT:{response.headers.get('retry-after', '')}")
+        if not response.ok:
+            detail = response.text[:1200]
+            raise RuntimeError(
+                f"Groq API error {response.status_code} using model {GROQ_MODEL}: {detail}"
+            )
+        try:
+            content = response.json()["choices"][0]["message"].get("content") or ""
+            return extract_json_object(content)
+        except (KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            if attempt == 1:
+                raise ValueError(
+                    f"Groq returned invalid JSON twice; last response: {str(content)[:500]}"
+                ) from exc
+
+    raise ValueError("Groq did not return valid JSON after one retry.")
 
 
 def clean(value):
@@ -259,4 +305,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
