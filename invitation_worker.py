@@ -297,7 +297,7 @@ def build_email(author, title, detail_sentence):
 
     if detail_sentence:
         personal_line = (
-            f"I came across {title} and was particularly interested in "
+            "One detail that caught my attention was the book's premise: "
             f"{detail_sentence}"
         )
     else:
@@ -356,7 +356,9 @@ def quality_check(author, title, research, subject, body):
 
 def revise_email(author, title, research, subject, body, issues):
     prompt = """You are revising a first-contact invitation after an independent quality review.
-Keep the same approved structure, benefits, conditions, identity placeholders, and single call to action.
+Preserve the actual sender identity exactly as supplied in the current email: the community is named Prime Pantheon and the sender is Emmanuel A. Richard.
+Never replace real names with placeholders. Never write [Reading Community Name], [Community Name], or any other bracketed identity placeholder.
+Keep the approved structure, benefits, conditions, and single call to action.
 Do not add facts or promises. Do not remove the conditional nature of the editorial showcase or live conversation.
 Make only the improvements needed to address the review issues. Keep it concise and natural.
 Return a JSON object with exactly two keys: subject and body."""
@@ -377,6 +379,25 @@ Return a JSON object with exactly two keys: subject and body."""
 
     if not new_subject or not new_body or len(new_body) > 5000:
         raise ValueError("Automatic revision returned an incomplete invitation.")
+
+    # Enforce the real brand identity even if the model reintroduces placeholders.
+    new_body = re.sub(
+        r"\[(?:reading\s+)?community\s+name\]",
+        "Prime Pantheon",
+        new_body,
+        flags=re.IGNORECASE,
+    )
+    new_body = re.sub(
+        r"I'm reaching out from\s+.*?\s+to invite you",
+        "I'm reaching out from Prime Pantheon to invite you",
+        new_body,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+    if "Prime Pantheon" not in new_body:
+        new_body += "\n\nPrime Pantheon"
+    if re.search(r"\[[^\]]{1,80}\]", new_body):
+        raise ValueError("Automatic revision returned an unresolved placeholder.")
 
     return new_subject, new_body
 
@@ -486,6 +507,7 @@ def main():
 
             detail = get_supported_detail(research)
             subject, body = build_email(author, title, detail)
+            body = body.replace("[Reading Community Name]", "Prime Pantheon")
 
             score, passed, issues = quality_check(
                 author, title, research, subject, body
