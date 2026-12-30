@@ -1,0 +1,35 @@
+name: Readers Society Invitation Worker
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+
+concurrency:
+  group: readers-society-invitations
+  cancel-in-progress: false
+
+jobs:
+  invitations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install worker dependencies
+        run: pip install supabase requests
+      - name: Generate and quality-check invitations
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GROQ_MODEL: groq/compound
+          BATCH_SIZE: "5"
+          PAUSE_SECONDS: "8"
+          MIN_QUALITY_SCORE: "90"
+        run: python invitation_worker.py
+        
