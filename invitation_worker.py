@@ -10,7 +10,7 @@ from supabase import create_client
 SUPABASE_URL = os.environ["SUPABASE_URL"]
 SUPABASE_SERVICE_ROLE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
 GROQ_API_KEY = os.environ["GROQ_API_KEY"]
-GROQ_MODEL = os.getenv("GROQ_MODEL", "groq/compound")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
 BATCH_SIZE = int(os.getenv("BATCH_SIZE", "5"))
 PAUSE_SECONDS = float(os.getenv("PAUSE_SECONDS", "8"))
 MIN_QUALITY_SCORE = int(os.getenv("MIN_QUALITY_SCORE", "90"))
@@ -51,7 +51,9 @@ def groq_json(system_prompt, user_content, max_tokens=1200):
     )
     if response.status_code == 429:
         raise RuntimeError(f"GROQ_RATE_LIMIT:{response.headers.get('retry-after', '')}")
-    response.raise_for_status()
+    if not response.ok:
+        detail = response.text[:1200]
+        raise RuntimeError(f"Groq API error {response.status_code} using model {GROQ_MODEL}: {detail}")
     content = response.json()["choices"][0]["message"].get("content") or ""
     match = re.search(r"\{.*\}", content, re.S)
     if not match:
@@ -257,3 +259,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
