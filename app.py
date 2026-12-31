@@ -86,6 +86,63 @@ if current_user is None:
 
 user_id = current_user.id
 st.success("Database connected. You are signed in.")
+
+# GMAIL ACCOUNT CONNECTIONS
+GMAIL_OAUTH_URL = "https://ofhcacjgoxpxydgznosm.supabase.co/functions/v1/gmail-oauth"
+st.divider()
+st.header("Gmail accounts")
+st.write("Connect a Gmail account to Readers Society. You will approve access on Google's website.")
+
+if st.button("Connect a Gmail account", type="primary", key="connect_gmail_account"):
+    try:
+        oauth_response = requests.post(
+            GMAIL_OAUTH_URL,
+            headers={
+                "Authorization": f"Bearer {st.session_state.access_token}",
+                "apikey": st.secrets["SUPABASE_KEY"],
+                "Content-Type": "application/json",
+            },
+            json={},
+            timeout=30,
+        )
+        if not oauth_response.ok:
+            st.error("Could not start Google connection. Check the Gmail OAuth function configuration.")
+        else:
+            authorization_url = oauth_response.json().get("authorization_url")
+            if authorization_url:
+                st.link_button("Continue to Google to connect Gmail", authorization_url, type="primary")
+                st.info("Open the Google link, choose the Gmail account, and approve access. Then return here and refresh the list.")
+            else:
+                st.error("The connection service did not return Google's authorization link.")
+    except Exception as e:
+        st.error(f"Could not contact the Gmail connection service: {e}")
+
+col_refresh, col_note = st.columns([1, 3])
+with col_refresh:
+    refresh_accounts = st.button("Refresh account list", key="refresh_gmail_accounts")
+try:
+    account_rows = (
+        supabase.table("email_accounts")
+        .select("id,email_address,status,daily_limit,sent_today,last_sent_at,last_error,connected_at")
+        .eq("owner_id", user_id)
+        .order("connected_at", desc=True)
+        .execute()
+    ).data or []
+    if account_rows:
+        safe_accounts = [{
+            "Gmail address": row.get("email_address", ""),
+            "Status": row.get("status", "unknown"),
+            "Daily limit": row.get("daily_limit", 0),
+            "Sent today": row.get("sent_today", 0),
+            "Connected": row.get("connected_at", ""),
+            "Last error": row.get("last_error") or "—",
+        } for row in account_rows]
+        st.dataframe(pd.DataFrame(safe_accounts), use_container_width=True, hide_index=True)
+        st.caption(f"{len(account_rows)} Gmail account(s) connected. Sending is not enabled by this dashboard update.")
+    else:
+        st.info("No Gmail accounts connected yet. Tap Connect a Gmail account to begin.")
+except Exception as e:
+    st.error(f"Could not load Gmail accounts: {e}")
 if st.button("Sign out"):
     try:
         supabase.auth.sign_out()
