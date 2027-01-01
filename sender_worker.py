@@ -12,27 +12,26 @@ URL = os.environ["SUPABASE_URL"]
 KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
 ENC_KEY = os.environ["TOKEN_ENCRYPTION_KEY"]
 OWNER_ID = os.environ["OWNER_USER_ID"]
-TEST_EMAIL = os.environ["TEST_RECIPIENT"]
-
-if not TEST_EMAIL.strip():
-    raise RuntimeError("Test recipient is missing.")
+TEST_EMAIL = os.environ["TEST_RECIPIENT"].strip()
 
 db = create_client(URL, KEY)
 
 
 def decrypt_tokens(bundle):
     data = base64.b64decode(bundle)
-    iv = data[:12]
-    ciphertext = data[12:]
     key = hashlib.sha256(ENC_KEY.encode()).digest()
-    plaintext = AESGCM(key).decrypt(iv, ciphertext, None)
+    plaintext = AESGCM(key).decrypt(data[:12], data[12:], None)
     return json.loads(plaintext.decode())
 
 
 def main():
+    print("Checking account and drafted invitations...")
+
     jobs = db.table("research_jobs").select(
         "id,owner_id"
     ).eq("owner_id", OWNER_ID).execute().data
+
+    print("Jobs found:", len(jobs))
 
     for job in jobs:
         items = db.table("research_job_items").select(
@@ -45,11 +44,21 @@ def main():
             continue
 
         item = items[0]
+        item_id = str(item["id"])
 
         if not item.get("email_subject") or not item.get("email_body"):
-            continue
+            print("Draft is missing subject or body.")
+            return
 
-        item_id = str(item["id"])
+        existing = db.table("send_attempts").select(
+            "id,status"
+        ).eq("owner_id", OWNER_ID).eq(
+            "item_id", item_id
+        ).execute().data
+
+        if existing:
+            print("Already claimed:", existing)
+            return
 
         accounts = db.table("email_accounts").select(
             "id,email_address,encrypted_token_bundle"
@@ -58,12 +67,13 @@ def main():
         ).limit(1).execute().data
 
         if not accounts:
-            raise RuntimeError("No connected Gmail account.")
+            print("No connected Gmail account found.")
+            return
 
         account = accounts[0]
 
-        # Claim the item before sending. The unique database
-        # constraint prevents a second attempt for this item.
+        print("Creating send attempt...")
+
         try:
             db.table("send_attempts").insert({
                 "owner_id": OWNER_ID,
@@ -74,14 +84,14 @@ def main():
                 "subject": "[TEST] " + item["email_subject"],
                 "status": "claimed",
             }).execute()
-        except Exception:
-            print("Item already claimed. Skipping.")
-            continue
+        except Exception as error:
+            print("DATABASE INSERT ERROR:", repr(error))
+            raise
+
+        print("Attempt recorded. Preparing Gmail test...")
 
         try:
-            tokens = decrypt_tokens(
-                account["encrypted_token_bundle"]
-            )
+            tokens = decrypt_tokens(account["encrypted_token_bundle"])
 
             response = requests.post(
                 "https://oauth2.googleapis.com/token",
@@ -94,7 +104,6 @@ def main():
                 timeout=30,
             )
             response.raise_for_status()
-            access_token = response.json()["access_token"]
 
             message = (
                 f"To: {TEST_EMAIL}\r\n"
@@ -111,7 +120,7 @@ def main():
             result = requests.post(
                 "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
                 headers={
-                    "Authorization": f"Bearer {access_token}"
+                    "Authorization": f"Bearer {response.json()['access_token']}"
                 },
                 json={"raw": encoded},
                 timeout=30,
@@ -137,7 +146,7 @@ def main():
             ).execute()
             raise
 
-    print("No drafted invitation available for testing.")
+    print("No drafted invitation available.")
 
 
 if __name__ == "__main__":
