@@ -29,4 +29,6 @@ jobs:
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           TEST_RECIPIENT: ${{ secrets.TEST_RECIPIENT }}
+          OWNER_USER_ID: ${{ secrets.OWNER_USER_ID }}
         run: python sender_worker.py
+        
