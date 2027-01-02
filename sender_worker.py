@@ -1,3 +1,4 @@
+
 import os
 import base64
 import hashlib
@@ -17,6 +18,7 @@ CLIENT_SECRET = os.environ["GOOGLE_CLIENT_SECRET"]
 RECIPIENT = os.environ["TEST_RECIPIENT"]
 
 SENDER = "emmaspecialist1@gmail.com"
+SENDER_NAME = "Emmanuel A. Richard"
 
 db = create_client(URL, KEY)
 
@@ -38,10 +40,8 @@ def main():
         print("ERROR: Test Gmail account not found.")
         return
 
-    account = accounts[0]
-
     encrypted = base64.b64decode(
-        account["encrypted_token_bundle"]
+        accounts[0]["encrypted_token_bundle"]
     )
 
     key = hashlib.sha256(ENC_KEY.encode()).digest()
@@ -86,7 +86,7 @@ def main():
 
     message = EmailMessage()
     message["To"] = RECIPIENT
-    message["From"] = SENDER
+    message["From"] = f"{SENDER_NAME} <{SENDER}>"
     message["Subject"] = "Readers Society - Email Delivery Test"
 
     message.set_content(
@@ -115,6 +115,7 @@ def main():
 
     if send_response.ok:
         print("TEST EMAIL SENT SUCCESSFULLY")
+        print("Display name:", SENDER_NAME)
         print("From:", SENDER)
         print("To:", RECIPIENT)
         print("Gmail message ID:", send_response.json().get("id"))
