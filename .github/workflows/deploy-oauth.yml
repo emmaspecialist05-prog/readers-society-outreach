@@ -19,3 +19,12 @@ jobs:
         run: supabase functions deploy gmail-oauth --project-ref ofhcacjgoxpxydgznosm --yes
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+
+      - name: Check encryption key fingerprint
+        run: |
+          curl --fail --silent --show-error \
+            -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" \
+            -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
+            "https://ofhcacjgoxpxydgznosm.supabase.co/functions/v1/gmail-oauth?diagnostic=key-fingerprint"
+        env:
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
