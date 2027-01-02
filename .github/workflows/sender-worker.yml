@@ -1,4 +1,3 @@
-
 name: Readers Society Sender Test
 
 on:
@@ -21,6 +20,12 @@ jobs:
       - name: Install dependencies
         run: pip install supabase requests cryptography
 
+      - name: Check encryption key fingerprint
+        env:
+          TOKEN_ENCRYPTION_KEY: ${{ secrets.TOKEN_ENCRYPTION_KEY }}
+        run: |
+          python -c "import hashlib,os; k=hashlib.sha256(os.environ['TOKEN_ENCRYPTION_KEY'].encode()).digest(); print('Encryption key fingerprint:',hashlib.sha256(k).hexdigest()[:12])"
+
       - name: Run sender test
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
@@ -31,4 +36,3 @@ jobs:
           TEST_RECIPIENT: ${{ secrets.TEST_RECIPIENT }}
           OWNER_USER_ID: ${{ secrets.OWNER_USER_ID }}
         run: python sender_worker.py
-        
